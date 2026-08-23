@@ -8,7 +8,7 @@ Source: [`packages/core/tools/src/index.ts`](../../packages/core/tools/src/index
 
 ## `ToolDefinition` — a registered tool
 
-A `ToolSchema` (the model-facing fields) plus a mandatory canonical output declaration, the `execute` function, host-only scheduler metadata, an optional final-content callback, and optional UI presenters. The registry holds these; the loop dispatches calls through them. The registry's `schemas()` builds the model-facing `ToolSchema[]` by an explicit allowlist — `output`/`execute`/`finalizeContent`/`timeoutMs`/`isConcurrencySafe`/`presentCall`/`presentResult` must never leak into a model request.
+A `ToolSchema` (the model-facing fields) plus a mandatory canonical output declaration, the `execute` function, host-only scheduler metadata, an optional final-content callback, and either a durable presenter identity or inline UI presenters. The registry holds these; the loop dispatches calls through them. The registry's `schemas()` builds the model-facing `ToolSchema[]` by an explicit allowlist — `output`/`execute`/`finalizeContent`/`timeoutMs`/`isConcurrencySafe`/`presenterId`/`presentCall`/`presentResult` must never leak into a model request.
 
 ```ts type-equiv
 /** Tool-owned canonical output contract used after the body returns a JSON value. */
@@ -72,6 +72,12 @@ interface ToolDefinition extends ToolSchema {
    * @returns Whether this call may join a parallel group.
    */
   isConcurrencySafe?(args: unknown): boolean
+  /**
+   * Stable process-global presenter identity persisted with direct calls.
+   * Mutually exclusive with inline `presentCall` and `presentResult`; the
+   * referenced presenter must already exist when this definition registers.
+   */
+  readonly presenterId?: ToolPresenterId
   /**
    * Optional: how to present the PENDING state of one call in a UI, derived from
    * the call's `args` (parsed arguments, `unknown` — the tool validates/narrows
@@ -148,7 +154,7 @@ type InferArgs<S> = InferProperties<S, []>
 
 `defineTool({ name, description, parameters, output, execute, … })` ties parameter inference to `parameterSchemaSpecToJsonSchema()` and `validateArgs()`, and ties `execute`/`render`/`presentationMeta` to `InferValue<OutputSchema>`. Schema records contain only own enumerable string keys, and schema arrays are dense intrinsic arrays, so inference, compilation, and validation observe the same declaration. Inference stays exact through 16 container levels and then widens to `JsonValue`; runtime validation keeps walking the complete schema. `valueSchemaSpecToJsonSchema()` compiles output declarations through the same enforced raw subset. A parameter mismatch throws `ToolArgsError` (`INVALID_ARGS`); an invalid body or post-policy value throws `ToolOutputError` (`INVALID_TOOL_OUTPUT`). Both use the normal tool-error path. Raw JSON Schema remains open by default; unsupported keywords reject instead of being accepted without enforcement.
 
-Registration is a trusted same-process contract. The registry borrows the typed definition as readonly input, requires `output`, validates its raw schema, and checks semantic requirements such as a positive finite `timeoutMs`; `schemas()` constructs the model-facing projection when building a request, so execution and presentation share one resolved definition without leaking callbacks onto the wire.
+Registration is a trusted same-process contract. The registry borrows the typed definition as readonly input, requires `output`, validates its raw schema, and checks semantic requirements such as a positive finite `timeoutMs`. A `presenterId` must already resolve in the process-global presenter registry and cannot coexist with inline presentation callbacks. `schemas()` constructs the model-facing projection when building a request, so execution and presentation share one resolved definition without leaking callbacks or presenter identities onto the wire.
 
 ## `ToolRestriction` — one scope's live filter over what it inherits
 
@@ -310,6 +316,8 @@ interface ToolDispatchExecution extends Omit<ToolExecution, 'signal'> {
 
 `ToolExecutionToken` is an opaque runtime `Symbol` used only for identity comparison. Before policy, `execute()` materializes and freezes arguments, rejects non-JSON input, and assigns the token. Identity fields, the required caller signal, and the optional parent token remain readonly. A `ToolDispatchExecution` wrapper may replace but not remove the signal; the registry re-fuses the caller signal before invoking the body. Final observers receive the frozen execution identity.
 
+The symbol-keyed scheduler captures the exact visible `ToolDefinition` object and its `presenterId` synchronously before the loop appends a durable call-start event. Ordered preparation consumes that opaque start. If a session observer, awaited pre-policy hook, or later definition-dependent normalization stage replaces or removes the name, object-identity checks fail the call as `UNKNOWN_TOOL`; a same-named definition, even one carrying the same presenter id, cannot execute or project output under the captured identity. The original definition's snapshotted `finalizeContent` still owns last-mile shaping of the resulting failure.
+
 A `ToolGuard` is scope-aware final pre-dispatch policy. Its return type deliberately has no allow result: `undefined` preserves the waterfall decision, while a returned reason can only reduce permission, so a later listener cannot undo it.
 
 ```ts type-equiv
@@ -458,7 +466,26 @@ type ObjectJsonSchema = JsonSchemaNode & { type: 'object' }
 
 ## Tool-presentation UI vocabulary
 
-How a tool wants its call shown in a UI (an editor tool-call card, a CLI log line), provider-neutral so a tool describes itself without depending on any client protocol. `presentCall`/`presentResult` return a **`card`-tagged render intent** — a discriminated union a UI bridge switches on:
+How a tool wants its call shown in a UI (an editor tool-call card, a CLI log line), provider-neutral so a tool describes itself without depending on any client protocol. Inline `presentCall`/`presentResult` or a registered `ToolPresenter` return a **`card`-tagged render intent** — a discriminated union a UI bridge switches on:
+
+```ts type-equiv
+/** Stable identity of one process-global tool presenter. */
+type ToolPresenterId = Branded<'ToolPresenterId'>
+```
+
+```ts type-equiv
+/** Pure replay callbacks registered independently of a scoped tool definition. */
+interface ToolPresenter {
+  /** Render one pending call from its durable arguments. */
+  presentCall?(args: unknown): ToolCallView | undefined
+  /** Render one completed call from its durable arguments and result. */
+  presentResult?(args: unknown, result: ToolResult): ToolResultView | undefined
+}
+```
+
+`ToolPresenterId(id)` brands the owner-chosen stable string. An unscoped host plugin registers the pure callbacks with `ctx.tools.registerPresenter()` before registering any definition that references the id; scoped presenter registration, duplicate ids, unknown references, and mixing an id with inline callbacks fail. Registration and disposal emit `tools/change`, and the calling fiber owns disposal. `defineToolPresenter(parameters, presenter)` infers the standalone callbacks' argument type and soft-validates durable arguments before invoking them, so an older or drifted record returns `undefined` rather than calling code under a false type assumption.
+
+For a keyed direct call, the loop persists the raw presenter id inside `tool/call`. Live and cold ApiProxy projection both resolve that exact process-global id; if it is unknown, projection deliberately returns no specialized view and MUST NOT fall back to a same-named current definition. Legacy unkeyed records keep their scope/name resolution, including delegation from a current keyed definition to its registered presenter. Stable ids therefore version semantics, not deployments: an incompatible argument or view-contract change mints a new id so old calls cannot be mislabeled.
 
 - `ToolCallView` (pending): `{ card: 'generic', title, kind?, rawInput?, content?, locations? }` (the default card; `locations` is `{ path, line? }[]` files the call reads/modifies, for editor follow-along), `{ card: 'terminal', title, description?, cwd? }` (a shell command → a terminal card), or `{ card: 'diff', title, diffs, locations? }` (a file create/modify → an inline diff card; `diffs` is `{ path, oldText, newText }[]`, `oldText: null` for a new file).
 - `ToolResultView` (completed): `{ card: 'generic', title?, content? }`, `{ card: 'terminal', title?, output?, exitCode?, signal? }` (the captured run output + exit; a capable UI shows an exit-status pill, while another may derive a fenced ` ```console ` fallback), `{ card: 'diff', title?, diffs }` (a completed file mutation → the change to show, typically the applied hunks with context lines computed from the before/after content, or a whole-file diff when there is no before-image), `{ card: 'search', shape, title?, truncated, total, … }` (a completed discovery search → grouped-by-file matches for `shape: 'matches'` (grep) or a flat path list for `shape: 'paths'` (glob); `truncated`/`total` report whether the inline result was capped so a UI never presents a partial result as complete; the view carries no result text — a UI without a search card falls back to the raw result content), `{ card: 'read', title?, path, offset, lines, totalLines, lang?, content? }` (a completed file read → a line-numbered, optionally syntax-highlighted code view; `offset` is the 1-based first line the window requested, kept even when `lines` is empty; `lang` is a language hint from the extension, and `content` is the envelope-stripped text a UI without read support falls back to), or `{ card: 'web', kind: 'search' | 'fetch', title?, … }` (a completed web retrieval; `kind: 'search'` carries the structured `sources`/`answer?`/`truncated`, `kind: 'fetch'` carries `url`/`statusCode`/`truncated`, and a UI without the `web` capability falls back to the raw result content — the body is not duplicated into the view). Completed views replace pending views, so mutation tools return a diff result even when it duplicates the call-time snippet; a search and a web retrieval have no `card` call-time analogue (their pending state stays a generic card, since the structured result exists only after `execute`).
@@ -494,6 +521,24 @@ Tool registry and execution pipeline. Scoped registrations shadow globals; one v
  * @returns the exact disposer that restores the deployment default.
  */
 presentAs(mode: ToolPresentationMode): () => void
+
+/**
+ * Register one pure presenter in the process-global replay table. Presenter
+ * identities cannot be scoped because a cold log has no live agent scope;
+ * the calling fiber still owns disposal for HMR and plugin teardown.
+ * @param id - stable identity persisted on calls using this presenter.
+ * @param presenter - pure replay callbacks.
+ * @returns the exact disposer that unregisters this presenter.
+ */
+registerPresenter(id: ToolPresenterId, presenter: ToolPresenter): () => void
+
+/**
+ * Resolve one exact process-global presenter identity without tool-name or
+ * scope fallback.
+ * @param id - durable presenter identity.
+ * @returns the registered presenter, or `undefined` when its owner is absent.
+ */
+getPresenter(id: ToolPresenterId): ToolPresenter | undefined
 
 /**
  * Register globally or in the calling agent scope. Scoped tools shadow

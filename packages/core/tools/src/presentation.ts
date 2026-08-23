@@ -6,6 +6,50 @@
  */
 
 import type { ContentBlock } from '@deepseek-ai/dsh-llm'
+import type { Branded } from '@deepseek-ai/dsh-brand'
+import type { JsonValue } from '@deepseek-ai/dsh-session/types'
+
+/** Stable identity of one process-global tool presenter. */
+export type ToolPresenterId = Branded<'ToolPresenterId'>
+
+/**
+ * Brand a durable presenter identity.
+ * @param id - process-global presenter id chosen by the presenter owner.
+ * @returns the same string branded as a presenter id.
+ */
+export function ToolPresenterId(id: string): ToolPresenterId {
+  return id as ToolPresenterId
+}
+
+/** The completed durable outcome supplied to a tool presenter. */
+export interface ToolResult {
+  /** The final model-facing content (or the rendered error text on failure). */
+  content: ContentBlock[]
+  /** Whether the call failed. */
+  isError: boolean
+  /**
+   * Tool-private presentation metadata projected by its output declaration.
+   * Absent when the tool declared no projector or the call was nested under a
+   * composite transport.
+   */
+  meta?: JsonValue
+}
+
+/** Pure replay callbacks registered independently of a scoped tool definition. */
+export interface ToolPresenter {
+  /** Render one pending call from its durable arguments. */
+  presentCall?(args: unknown): ToolCallView | undefined
+  /** Render one completed call from its durable arguments and result. */
+  presentResult?(args: unknown, result: ToolResult): ToolResultView | undefined
+}
+
+/** Typed authoring view accepted by {@link import('./schema.ts').defineToolPresenter}. */
+export interface TypedToolPresenter<Args> {
+  /** Render one pending call from typed arguments. */
+  presentCall?(args: Args): ToolCallView | undefined
+  /** Render one completed call from typed arguments and its durable result. */
+  presentResult?(args: Args, result: ToolResult): ToolResultView | undefined
+}
 
 /**
  * Category of a tool call, used by a UI to pick an icon or treatment. The

@@ -47,12 +47,20 @@ SNAPSHOT_SESSION_ID = "advanced-executable"
 SNAPSHOT_DIRECT_CHILD_PROMPT = "Reply with exactly DIRECT_CHILD_OK and nothing else."
 SNAPSHOT_WORKFLOW_CHILD_PROMPT = "Reply with exactly WORKFLOW_CHILD_OK and nothing else."
 SNAPSHOT_FINAL_TEXT = "ADVANCED_EXECUTABLE_OK"
+SNAPSHOT_PRESENTER_PLUGIN_CODE = """\
+export const inject = ['tools']
+export function apply(ctx) {
+  ctx.tools.registerPresenter('snapshot/double@1', {})
+}
+"""
 SNAPSHOT_PLUGIN_CODE = """\
 return (ctx) => {
+  const presenterId = 'snapshot/double@1'
   harness.registerTool(ctx, harness.defineTool({
     name: 'snapshot_double',
     description: 'Double a number for executable snapshot verification.',
     parameters: { value: { type: 'number', required: true } },
+    presenterId,
     output: {
       schema: { type: 'number' },
       render(_args, value) {
@@ -121,6 +129,10 @@ CUSTOM_CORDIS = """\
   name: '@deepseek-ai/dsh-cordis-host-runner'
 - id: cordis-tool
   name: '@deepseek-ai/dsh-tool-cordis'
+"""
+SNAPSHOT_CORDIS = CUSTOM_CORDIS + """\
+- id: snapshot-presenter
+  name: ./snapshot-presenter.mjs
 """
 FS_SEARCH_CORDIS = """\
 - id: sdk-jsonrpc-server
@@ -512,8 +524,16 @@ def advanced_tool_followup(
     if call_id == "advanced-run" and tool_name == "cordis_run":
         if "snap-1/pkg-1 is running (run-1)" not in tool_text:
             raise AssertionError(f"cordis_run returned no running Package ids: {tool_text}")
-        assert_advertised_tool(body, "run_code")
         assert_advertised_tool(body, "snapshot_double")
+        return tool_call_chunks(
+            "advanced-direct-tool",
+            "snapshot_double",
+            {"value": 21},
+        )
+    if call_id == "advanced-direct-tool" and tool_name == "snapshot_double":
+        if "42" not in tool_text:
+            raise AssertionError(f"direct dynamic tool returned no value: {tool_text}")
+        assert_advertised_tool(body, "run_code")
         return tool_call_chunks(
             "advanced-code",
             "run_code",
@@ -872,7 +892,10 @@ def smoke_sdk_snapshot(base_url: str, executable: Path, update_snapshots: bool) 
         root = Path(temporary).resolve()
         sessions = root / "sessions"
         cordis = root / "cordis.yml"
-        cordis.write_text(CUSTOM_CORDIS)
+        (root / "snapshot-presenter.mjs").write_text(
+            SNAPSHOT_PRESENTER_PLUGIN_CODE, encoding="utf-8",
+        )
+        cordis.write_text(SNAPSHOT_CORDIS)
         with DeepSeekHarness(
             provider="deepseek-official",
             model="smoke-model",

@@ -93,7 +93,7 @@ export async function executeToolCalls(
     next += outcome.consumed
     concluded ||= outcome.concluded
     if (outcome.aborted) {
-      for (const call of planned.slice(next)) appendSkippedToolCall(session, turn, step, call.block)
+      for (const call of planned.slice(next)) appendSkippedToolCall(ctx, session, turn, step, call)
       return { concluded }
     }
   }
@@ -164,9 +164,14 @@ async function runGroup(
   const startCall = async (index: number): Promise<void> => {
     // oxlint-disable-next-line typescript/no-non-null-assertion -- bounded index
     const call = group[index]!
-    callSeqs[index] = appendToolCall(session, turn, step, call.block)
+    const scheduler = ctx.tools[TOOL_RUNTIME_SCHEDULER]
+    // Capture definition + presenter identity before append. `session/event`
+    // listeners run synchronously, so prepare must consume this exact start
+    // rather than resolve a same-named replacement after the event fires.
+    const start = scheduler.start(call.exec)
+    callSeqs[index] = appendToolCall(session, turn, step, call, start.presenterId)
     started++
-    const prepared = await ctx.tools[TOOL_RUNTIME_SCHEDULER].prepare(call.exec)
+    const prepared = await scheduler.prepare(start)
     throwSchedulerFailure()
     switch (prepared.kind) {
       case 'dispatch': {
@@ -237,7 +242,7 @@ async function runGroup(
   if (aborted) {
     // Started calls and accepted context settle first; every remaining model
     // call then receives an ordered synthetic result before the turn aborts.
-    for (const call of group.slice(started)) appendSkippedToolCall(session, turn, step, call.block)
+    for (const call of group.slice(started)) appendSkippedToolCall(ctx, session, turn, step, call)
     return { consumed: group.length, aborted: true, concluded }
   }
   /* v8 ignore next -- unreachable: a non-aborted group commits every started call */
@@ -246,9 +251,12 @@ async function runGroup(
 }
 
 /** Append the durable call/result pair for a model call skipped after cancellation. */
-function appendSkippedToolCall(session: Session, turn: number, step: number, block: ToolCallBlock): void {
-  const callSeq = appendToolCall(session, turn, step, block)
-  appendToolResult(session, turn, step, block, {
+function appendSkippedToolCall(ctx: Context, session: Session, turn: number, step: number, call: PlannedCall): void {
+  // Even a synthetically skipped call gets a start-time presenter identity for
+  // durable replay; its opaque token is intentionally never prepared.
+  const start = ctx.tools[TOOL_RUNTIME_SCHEDULER].start(call.exec)
+  const callSeq = appendToolCall(session, turn, step, call, start.presenterId)
+  appendToolResult(session, turn, step, call.block, {
     content: [{ type: 'text', text: 'Error: tool call aborted before dispatch' }],
     isError: true,
     error: {
@@ -259,8 +267,22 @@ function appendSkippedToolCall(session: Session, turn: number, step: number, blo
 }
 
 /** Append a started call and return the event seq that its result must cite. */
-function appendToolCall(session: Session, turn: number, step: number, block: ToolCallBlock): number {
-  const event = session.append('tool/call', { turn, step, callId: block.id, name: block.name, arguments: block.arguments })
+function appendToolCall(
+  session: Session,
+  turn: number,
+  step: number,
+  call: PlannedCall,
+  presenterId: string | undefined,
+): number {
+  const { block } = call
+  const event = session.append('tool/call', {
+    turn,
+    step,
+    callId: block.id,
+    name: block.name,
+    arguments: block.arguments,
+    ...presenterId === undefined ? {} : { presenterId },
+  })
   return event.seq
 }
 

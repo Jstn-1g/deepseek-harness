@@ -12,8 +12,9 @@ import { Context } from '@deepseek-ai/cordis'
 import AgentRegistry from '@deepseek-ai/dsh-agent'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import SessionStore from '@deepseek-ai/dsh-session'
+import { createScope } from '@deepseek-ai/dsh-scope'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
-import ToolRuntime, { defineContentToolFixture } from '@deepseek-ai/dsh-tools'
+import ToolRuntime, { defineContentToolFixture, defineToolPresenter, ToolPresenterId } from '@deepseek-ai/dsh-tools'
 import { CallId, createMessage, createToolResultMessage, createUserMessage } from '@deepseek-ai/dsh-llm'
 import type { ContentBlock } from '@deepseek-ai/dsh-llm'
 import type { Session, SessionEvent, SessionId } from '@deepseek-ai/dsh-session'
@@ -370,5 +371,197 @@ describe('mux live view computation', () => {
     const frames = await collected
     const result = frames.find(f => f.type === 'session/event' && f.event.type === 'tool/result')
     expect(result?.type === 'session/event' && result.view).toEqual({ for: 'result', view: { card: 'terminal', output: 'done' } })
+  })
+})
+
+describe('durable presenter identity replay', () => {
+  it('keeps a shadow tool presenter after its live agent scope is disposed', async () => {
+    const { ctx } = await harness()
+    const presenterId = ToolPresenterId('better-edit/edit@1')
+    const betterEditParameters = {
+      path: { type: 'string', required: true },
+      edits: { type: 'array', required: true, items: { type: 'array', items: { type: 'string' } } },
+    } as const
+    const disposePresenter = ctx.tools.registerPresenter(presenterId, defineToolPresenter(betterEditParameters, {
+      presentResult: args => ({
+        card: 'diff',
+        title: `Better edit ${args.path}`,
+        diffs: [{ path: args.path, oldText: 'before', newText: 'after' }],
+      }),
+    }))
+    const standingKey = { agentPreset: 'standard' }
+    let standingScope!: ReturnType<typeof createScope>
+    const standingOwner = await ctx.plugin(Object.assign((inner: Context) => {
+      standingScope = createScope(inner, standingKey)
+    }, { inject: ['tools'] }))
+    standingScope.ctx.tools.register(tool('edit', {
+      presentResult: () => ({
+        card: 'diff',
+        title: 'Built-in edit',
+        diffs: [{ path: 'wrong.ts', oldText: 'old', newText: 'new' }],
+      }),
+    }))
+    ctx.provide('agentPresets', {
+      standingKeyFor: () => Promise.resolve(standingKey),
+    } as never)
+    const api = createApiProxy(ctx, {
+      defaultModelSelection: () => ({ provider: 'p', model: 'm' }),
+      cwd: '/tmp',
+    })
+    const session = ctx.sessions.create('durable-presenter-shadow' as SessionId, {
+      meta: { cwd: '/tmp', agentPreset: 'standard' },
+    })
+    const agent = { id: session.id, session, status: 'idle', inbox: { hasPending: false } } as Agent
+    let agentScope!: ReturnType<typeof createScope>
+    const agentOwner = await ctx.plugin(Object.assign((inner: Context) => {
+      agentScope = createScope(inner, agent, { parent: standingKey })
+    }, { inject: ['tools'] }))
+    ;(agent as Agent & { ctx: Context }).ctx = agentScope.ctx
+    agentScope.ctx.tools.register(defineContentToolFixture({
+      name: 'edit',
+      description: 'Agent-scoped better edit',
+      parameters: betterEditParameters,
+      presenterId,
+      async execute() { return [] },
+    }))
+    const unregisterAgent = ctx.agents.register(agent)
+    const liveAbort = new AbortController()
+    const liveFrames = collect(
+      api.events.mux({ rpcId: RpcId('durable-presenter-live'), payload: {} }, liveAbort.signal),
+      3,
+      liveAbort,
+    )
+    const callId = CallId('durable-shadow-edit')
+    session.append('turn/start', { turn: 1 })
+    session.append('tool/call', {
+      turn: 1,
+      step: 1,
+      callId,
+      name: 'edit',
+      arguments: JSON.stringify({ path: 'src/example.ts', edits: [['before', 'after']] }),
+      presenterId: String(presenterId),
+    })
+    session.append('tool/result', {
+      turn: 1,
+      step: 1,
+      message: createToolResultMessage({
+        callId,
+        content: [{ type: 'text', text: 'updated src/example.ts' }],
+        isError: false,
+      }),
+    }, { surfaceOp: 'append' })
+
+    const resultView = async (rpcId: string) => {
+      const response = await api.sessions.history({ rpcId: RpcId(rpcId), payload: { sessionId: session.id } })
+      if (!response.result.ok) throw new Error(response.result.error.message)
+      return response.result.value.events.find(entry =>
+        entry.event.type === 'tool/result'
+        && entry.event.data.message.source.callId === callId)?.view
+    }
+
+    let agentRegistered = true
+    let agentScopeDisposed = false
+    try {
+      const liveFrame = (await liveFrames).find(frame =>
+        frame.type === 'session/event'
+        && frame.event.type === 'tool/result'
+        && frame.event.data.message.source.callId === callId)
+      const live = liveFrame?.type === 'session/event' ? liveFrame.view : undefined
+      unregisterAgent()
+      agentRegistered = false
+      await agentScope.dispose()
+      agentScopeDisposed = true
+      const cold = await resultView('durable-presenter-cold')
+      expect(live).toEqual({
+        for: 'result',
+        view: {
+          card: 'diff',
+          title: 'Better edit src/example.ts',
+          diffs: [{ path: 'src/example.ts', oldText: 'before', newText: 'after' }],
+        },
+      })
+      expect(cold).toEqual(live)
+    } finally {
+      if (agentRegistered) unregisterAgent()
+      if (!agentScopeDisposed) await agentScope.dispose()
+      await standingScope.dispose()
+      await agentOwner.dispose()
+      await standingOwner.dispose()
+      disposePresenter()
+    }
+  })
+
+  it('does not fall back by name for an unknown keyed id and preserves legacy unkeyed lookup', async () => {
+    const { ctx } = await harness()
+    const currentPresenterId = ToolPresenterId('example/terminal@1')
+    ctx.tools.registerPresenter(currentPresenterId, defineToolPresenter({
+      cmd: { type: 'string', required: true },
+    }, {
+      presentCall: args => ({ card: 'terminal', title: args.cmd }),
+      presentResult: () => ({ card: 'terminal', output: 'done' }),
+    }))
+    ctx.tools.register(defineContentToolFixture({
+      name: 'keyed-term',
+      description: 'keyed terminal presenter',
+      parameters: { cmd: { type: 'string', required: true } },
+      presenterId: currentPresenterId,
+      async execute() { return [] },
+    }))
+    const api = createApiProxy(ctx, { defaultModelSelection: () => ({ provider: 'p', model: 'm' }), cwd: '/tmp' })
+    const session = ctx.sessions.create()
+    ctx.agents.register({ id: session.id, session, status: 'idle', ctx } as Agent)
+    session.append('turn/start', { turn: 1 })
+    session.append('tool/call', {
+      turn: 1,
+      step: 1,
+      callId: CallId('unknown-keyed'),
+      name: 'keyed-term',
+      arguments: '{"cmd":"keyed"}',
+      presenterId: 'missing/terminal@1',
+    })
+    session.append('tool/result', {
+      turn: 1,
+      step: 1,
+      message: createToolResultMessage({
+        callId: CallId('unknown-keyed'),
+        content: [{ type: 'text', text: 'keyed result' }],
+        isError: false,
+      }),
+    }, { surfaceOp: 'append' })
+    session.append('tool/call', {
+      turn: 1,
+      step: 1,
+      callId: CallId('legacy-unkeyed'),
+      name: 'keyed-term',
+      arguments: '{"cmd":"legacy"}',
+    })
+    session.append('tool/result', {
+      turn: 1,
+      step: 1,
+      message: createToolResultMessage({
+        callId: CallId('legacy-unkeyed'),
+        content: [{ type: 'text', text: 'legacy result' }],
+        isError: false,
+      }),
+    }, { surfaceOp: 'append' })
+
+    const response = await api.sessions.history({ rpcId: RpcId('durable-presenter-fallback'), payload: { sessionId: session.id } })
+    if (!response.result.ok) throw new Error(response.result.error.message)
+    const entries = response.result.value.events
+    const call = (id: string) => entries.find(entry =>
+      entry.event.type === 'tool/call' && entry.event.data.callId === id)
+    const result = (id: string) => entries.find(entry =>
+      entry.event.type === 'tool/result' && entry.event.data.message.source.callId === id)
+
+    expect('view' in (call('unknown-keyed') ?? {})).toBe(false)
+    expect('view' in (result('unknown-keyed') ?? {})).toBe(false)
+    expect(call('legacy-unkeyed')?.view).toEqual({
+      for: 'call',
+      view: { card: 'terminal', title: 'legacy' },
+    })
+    expect(result('legacy-unkeyed')?.view).toEqual({
+      for: 'result',
+      view: { card: 'terminal', output: 'done' },
+    })
   })
 })

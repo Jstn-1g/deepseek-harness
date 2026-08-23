@@ -85,6 +85,8 @@ turn/start
 turn/end
 ```
 
+每次追加持久 `tool/call` 之前，工具调度器都会同步捕获当时精确可见的定义及其展示转换器身份。如果该定义在依赖定义的执行阶段之前被 dispose，或被同名对象替换，这次调用会以关闭方式失败，而不会让替换对象在已捕获身份下运行。
+
 `turn/*`、`step/*`、`user/message`、`assistant/*` 和 `tool/*` 是持久会话事件；其余是分属三个事件域的实时扩展点。`agent/pre-step`、`agent/request`、`llm/stream` 和三个 `tools/*` 事件是 waterfall（瀑布式事件），其监听器必须调用 `next()` 才能委托下去；`agent/turn-stopping` 是 serial 事件，没有 `next()`。
 
 输入通过同一个 inbox 到达驱动器。有些消息会立即唤醒它；注入的上下文会留在 inbox 中，直到另一条消息将其唤醒。

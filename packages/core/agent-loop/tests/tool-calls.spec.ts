@@ -9,7 +9,7 @@ import { createUserMessage, CallId, StreamChunk  } from '@deepseek-ai/dsh-llm'
 import SessionStore, { SessionEvent, SessionId } from '@deepseek-ai/dsh-session'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import LlmRuntime from '@deepseek-ai/dsh-llm'
-import ToolRuntime, { defineContentToolFixture, TOOL_ABORTED_BEFORE_DISPATCH, TOOL_RUNTIME_SCHEDULER, type PostToolDecision, type PreToolDecision } from '@deepseek-ai/dsh-tools'
+import ToolRuntime, { defineContentToolFixture, defineTool, defineToolPresenter, ToolPresenterId, TOOL_ABORTED_BEFORE_DISPATCH, TOOL_RUNTIME_SCHEDULER, type PostToolDecision, type PreToolDecision } from '@deepseek-ai/dsh-tools'
 import AgentRegistry, { type Agent } from '@deepseek-ai/dsh-agent'
 import AgentLoop, { DEFAULT_MAX_PARALLEL_TOOL_CALLS } from '@deepseek-ai/dsh-agent-loop'
 import { MockAdapter, textResponse } from './mock-adapter.ts'
@@ -95,6 +95,115 @@ async function until(predicate: () => boolean): Promise<void> {
   for (let i = 0; i < 1000 && !predicate(); i++) await new Promise(r => setTimeout(r, 0))
   if (!predicate()) throw new Error('until: condition never held')
 }
+
+describe('tool-call durable presenter identity', () => {
+  it('persists the agent-scoped shadow presenter id as a raw string', async () => {
+    const adapter = new MockAdapter([
+      multiCall([{ id: 'c1', name: 'keyed', args: {} }]),
+      textResponse('done'),
+    ])
+    const ctx = await harness(adapter)
+    const globalPresenterId = ToolPresenterId('example/global-keyed@1')
+    const scopedPresenterId = ToolPresenterId('example/scoped-keyed@1')
+    ctx.tools.registerPresenter(globalPresenterId, defineToolPresenter({}, {}))
+    ctx.tools.registerPresenter(scopedPresenterId, defineToolPresenter({}, {}))
+    ctx.tools.register(defineContentToolFixture({
+      name: 'keyed',
+      description: 'global keyed presenter tool',
+      parameters: {},
+      presenterId: globalPresenterId,
+      async execute() { return [{ type: 'text', text: 'ok' }] },
+    }))
+    const agent = ctx.agentLoop.create(SessionId('keyed-presenter'), { provider: 'mock', model: 'mock' })
+    agent.ctx.tools.register(defineContentToolFixture({
+      name: 'keyed',
+      description: 'agent-scoped keyed presenter tool',
+      parameters: {},
+      presenterId: scopedPresenterId,
+      async execute() { return [{ type: 'text', text: 'scoped ok' }] },
+    }))
+
+    agent.followup(createUserMessage({ content: [{ type: 'text', text: 'go' }], source: { kind: 'user' } }))
+    await waitForIdle(ctx, agent)
+
+    const call = events(agent).find(event => event.type === 'tool/call')
+    expect(call?.type === 'tool/call' ? call.data.presenterId : undefined).toBe('example/scoped-keyed@1')
+  })
+
+  it('does not run a same-name replacement installed by the synchronous tool/call observer', async () => {
+    const adapter = new MockAdapter([
+      multiCall([{ id: 'c1', name: 'keyed-swap', args: {} }]),
+      textResponse('done'),
+    ])
+    const ctx = await harness(adapter)
+    const presenterA = ToolPresenterId('example/keyed-swap-a@1')
+    ctx.tools.registerPresenter(presenterA, defineToolPresenter({}, {}))
+    let bodyA = 0
+    let bodyB = 0
+    let renderA = 0
+    let renderB = 0
+    let metaA = 0
+    let metaB = 0
+    let finalizerA = 0
+    const toolA = defineTool({
+      name: 'keyed-swap',
+      description: 'start-time tool A',
+      parameters: {},
+      presenterId: presenterA,
+      output: {
+        schema: { type: 'string' },
+        render(_args, value) { renderA += 1; return [{ type: 'text', text: value }] },
+        presentationMeta() { metaA += 1; return { owner: 'A' } },
+      },
+      finalizeContent() { finalizerA += 1; return undefined },
+      async execute() { bodyA += 1; return 'A' },
+    })
+    const toolB = defineTool({
+      name: 'keyed-swap',
+      description: 'replacement tool B',
+      parameters: {},
+      // Same durable ID on purpose: the execution fence must compare the
+      // ToolDefinition object, not accept presenter-ID equality.
+      presenterId: presenterA,
+      output: {
+        schema: { type: 'string' },
+        render(_args, value) { renderB += 1; return [{ type: 'text', text: value }] },
+        presentationMeta() { metaB += 1; return { owner: 'B' } },
+      },
+      async execute() { bodyB += 1; return 'B' },
+    })
+    const disposeA = ctx.tools.register(toolA)
+    const agent = ctx.agentLoop.create(SessionId('keyed-presenter-swap'), { provider: 'mock', model: 'mock' })
+    let preExecute = 0
+    ctx.on('tools/pre-execute', async (_exec, next) => { preExecute += 1; return next() })
+    ctx.on('session/event', (session, event) => {
+      if (session !== agent.session || event.type !== 'tool/call' || event.data.callId !== CallId('c1')) return
+      disposeA()
+      ctx.tools.register(toolB)
+    })
+
+    agent.followup(createUserMessage({ content: [{ type: 'text', text: 'go' }], source: { kind: 'user' } }))
+    await waitForIdle(ctx, agent)
+
+    const call = events(agent).find(event => event.type === 'tool/call')
+    expect(call?.type === 'tool/call' ? call.data.presenterId : undefined).toBe('example/keyed-swap-a@1')
+    const result = events(agent).find(event => event.type === 'tool/result')
+    expect(result?.type === 'tool/result' ? result.data.error : undefined).toEqual({
+      name: 'ToolNotFoundError',
+      code: 'UNKNOWN_TOOL',
+    })
+    expect(preExecute).toBe(0)
+    expect({ bodyA, bodyB, renderA, renderB, metaA, metaB, finalizerA }).toEqual({
+      bodyA: 0,
+      bodyB: 0,
+      renderA: 0,
+      renderB: 0,
+      metaA: 0,
+      metaB: 0,
+      finalizerA: 1,
+    })
+  })
+})
 
 describe('tool-call scheduler: grouping and barriers', () => {
   it('runs parallel-safe siblings concurrently (all start before any completes)', async () => {
@@ -464,7 +573,9 @@ describe('tool-call scheduler: abort handling', () => {
     ])
     const ctx = await harness(adapter)
     const gated = gatedParallelTool('p')
-    ctx.tools.register(gated.tool)
+    const skippedPresenter = ToolPresenterId('example/skipped-parallel@1')
+    ctx.tools.registerPresenter(skippedPresenter, defineToolPresenter({ id: { type: 'string', required: true } }, {}))
+    ctx.tools.register({ ...gated.tool, presenterId: skippedPresenter })
     const agent = ctx.agentLoop.create(SessionId('a1'), { provider: 'mock', model: 'mock' })
     ctx.on('session/event', (session, event) => {
       if (session === agent.session && event.type === 'assistant/message') {
@@ -478,6 +589,8 @@ describe('tool-call scheduler: abort handling', () => {
     expect(gated.started).toEqual([])
     expect(events(agent).filter(e => e.type === 'tool/call').map(e => e.data.callId))
       .toEqual([CallId('c1'), CallId('c2')])
+    expect(events(agent).filter(e => e.type === 'tool/call').map(e => e.data.presenterId))
+      .toEqual(['example/skipped-parallel@1', 'example/skipped-parallel@1'])
     expect(events(agent).filter(e => e.type === 'tool/result').map(e => ({
       callId: e.data.message.source.callId,
       isError: e.data.message.content[0].isError,
@@ -649,9 +762,9 @@ describe('tool-call scheduler: failure quiescence', () => {
     const dispatch = scheduler.dispatch.bind(scheduler)
     const prepareGate = Promise.withResolvers<undefined>()
     let thirdPrepareEntered = false
-    scheduler.prepare = async (exec) => {
-      const prepared = await prepare(exec)
-      if (exec.callId === CallId('c3')) {
+    scheduler.prepare = async (start) => {
+      const prepared = await prepare(start)
+      if (prepared.exec.callId === CallId('c3')) {
         thirdPrepareEntered = true
         await prepareGate.promise
       }

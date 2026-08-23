@@ -3,10 +3,17 @@
 import { HarnessError } from '@deepseek-ai/dsh-llm'
 import type { ContentBlock } from '@deepseek-ai/dsh-llm'
 import type { JsonValue } from '@deepseek-ai/dsh-session'
-import type { ToolDefinition, ToolExecution, ToolExecutionResult, ToolRunContext, ToolResult } from './index.ts'
+import type { ToolDefinition, ToolExecution, ToolExecutionResult, ToolRunContext } from './index.ts'
 import { assertSupportedJsonSchema, isJsonSchemaRecord, isPlainJsonArray, JsonSchemaError, validateJsonSchemaValue } from './json-schema.ts'
 import type { JsonSchemaNode, JsonSchemaScalar, ObjectJsonSchema } from './json-schema.ts'
-import type { ToolCallView, ToolResultView } from './presentation.ts'
+import type {
+  ToolCallView,
+  ToolPresenter,
+  ToolPresenterId,
+  ToolResult,
+  ToolResultView,
+  TypedToolPresenter,
+} from './presentation.ts'
 
 /** Annotation keywords shared by every author-facing schema node. */
 export interface ValueSchemaAnnotations {
@@ -479,6 +486,41 @@ export function validateArgs(spec: ParameterSchemaSpec, args: unknown): string[]
   return validateJsonSchemaValue(parameterSchemaSpecToJsonSchema(spec), args, '')
 }
 
+/**
+ * Define a pure presenter with the same typed, soft-validated argument contract
+ * as {@link defineTool}. Durable replay may supply older arguments; schema
+ * violations return `undefined` without invoking callbacks.
+ * @param parameters - per-property schema used to type and validate durable arguments.
+ * @param presenter - pure call/result renderers over validated arguments.
+ * @returns replay-safe callbacks erased to the registry input type.
+ */
+export function defineToolPresenter<const S extends ParameterSchemaSpec>(
+  parameters: S,
+  presenter: TypedToolPresenter<InferArgs<S>>,
+): ToolPresenter {
+  const schema = parameterSchemaSpecToJsonSchema(parameters)
+  const valid = (args: unknown): boolean => validateJsonSchemaValue(schema, args, '').length === 0
+  // Object-literal methods do not use `this`; retaining references is safe.
+  // oxlint-disable-next-line typescript/unbound-method
+  const userPresentCall = presenter.presentCall
+  // oxlint-disable-next-line typescript/unbound-method
+  const userPresentResult = presenter.presentResult
+  return {
+    ...userPresentCall === undefined ? {} : {
+      presentCall(args: unknown): ToolCallView | undefined {
+        if (!valid(args)) return undefined
+        return userPresentCall(args as InferArgs<S>)
+      },
+    },
+    ...userPresentResult === undefined ? {} : {
+      presentResult(args: unknown, result: ToolResult): ToolResultView | undefined {
+        if (!valid(args)) return undefined
+        return userPresentResult(args as InferArgs<S>, result)
+      },
+    },
+  }
+}
+
 /** Options for {@link defineTool}. */
 export interface DefineToolOptions<S extends ParameterSchemaSpec, O extends ValueSchemaSpec> {
   /** Tool name (must be unique). */
@@ -520,6 +562,11 @@ export interface DefineToolOptions<S extends ParameterSchemaSpec, O extends Valu
    * @returns replacement content, or `undefined` to preserve it.
    */
   finalizeContent?(exec: Readonly<ToolExecution>, result: Readonly<ToolExecutionResult>): ContentBlock[] | undefined
+  /**
+   * Stable registered presenter identity. Mutually exclusive with the inline
+   * presentation callbacks below.
+   */
+  readonly presenterId?: ToolPresenterId
   /**
    * Pure pending-state presenter.
    * @param args - typed validated arguments.
@@ -563,6 +610,9 @@ export function defineTool<const S extends ParameterSchemaSpec, const O extends 
   if (options.timeoutMs !== undefined && (!Number.isFinite(options.timeoutMs) || options.timeoutMs <= 0)) {
     throw new Error(`defineTool(${options.name}): timeoutMs must be a positive finite number`)
   }
+  if (options.presenterId !== undefined && (userPresentCall !== undefined || userPresentResult !== undefined)) {
+    throw new Error(`defineTool(${options.name}): presenterId is mutually exclusive with presentCall/presentResult`)
+  }
   const parameters = parameterSchemaSpecToJsonSchema(options.parameters)
   const outputSchema = valueSchemaSpecToJsonSchema(options.output.schema)
   const validate = (args: unknown): string[] => validateJsonSchemaValue(parameters, args, '')
@@ -581,6 +631,7 @@ export function defineTool<const S extends ParameterSchemaSpec, const O extends 
         },
       } : {},
     },
+    ...(options.presenterId !== undefined ? { presenterId: options.presenterId } : {}),
     ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
     async execute(args: unknown, exec: ToolRunContext): Promise<JsonValue> {
       const violations = validate(args)

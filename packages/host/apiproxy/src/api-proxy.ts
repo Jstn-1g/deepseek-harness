@@ -29,13 +29,14 @@ import {
   workspaceDomainState, workspaceRecord, WorkspaceId as brandWorkspaceId,
   WorkspaceMoveInvalidError, WorkspaceOrderInvalidError, WorkspaceUnknownSessionError,
 } from '@deepseek-ai/dsh-workspace'
-// Type-only: brings the `ctx.tools` Context merge into this program (viewFor reads presenters).
 import {
   InvalidPresetIdError, PresetExistsError, PresetMountError,
   PresetNotWritableError, resolveSessionPreset, UnknownPresetError,
 } from '@deepseek-ai/dsh-agent-presets'
 import type { PresetBearingSession } from '@deepseek-ai/dsh-agent-presets'
-import type {} from '@deepseek-ai/dsh-tools'
+// Brings the `ctx.tools` Context merge and durable presenter brand into this program.
+import { ToolPresenterId } from '@deepseek-ai/dsh-tools'
+import type { ToolPresenter } from '@deepseek-ai/dsh-tools'
 import type {
   ApiProxy, ConfigurableProviderView, CredentialView, GoalRef, HistoryEntry, HostFrame,
   ModelCatalogFailure, ModelProviderGroup,
@@ -611,7 +612,9 @@ export interface ApiProxyDefaults {
 }
 
 /** The tool/call payload fields the presenter path reads. */
-interface ToolCallData { callId: string; name: string; arguments: string }
+interface ToolCallData { callId: string; name: string; arguments: string; presenterId?: string }
+/** Parsed durable call fields used to pair a result with its exact presenter. */
+interface PresentedToolCall { name: string; args: unknown; presenterId?: string }
 /**
  * One outstanding approval question: the stable server-request id, the frame
  * material replayed to late mux subscribers, and the resolver that settles the
@@ -674,6 +677,27 @@ function matchesQuestions(payload: QuestionResponsePayload, pending: PendingQues
 }
 
 /**
+ * Resolve one call's presenter. Keyed calls use only their exact durable id;
+ * an unknown id intentionally gets no name fallback. Legacy unkeyed calls
+ * retain scope/name lookup, including a current definition that delegates to a
+ * registered presenter id.
+ */
+function presenterFor(
+  ctx: Context,
+  call: Pick<PresentedToolCall, 'name' | 'presenterId'>,
+  scope?: ScopeKey,
+): ToolPresenter | undefined {
+  if (call.presenterId !== undefined) {
+    return ctx.tools.getPresenter(ToolPresenterId(call.presenterId))
+  }
+  const definition = ctx.tools.get(call.name, scope)
+  if (definition?.presenterId !== undefined) {
+    return ctx.tools.getPresenter(definition.presenterId)
+  }
+  return definition
+}
+
+/**
  * Compute the render intent for a tool/call or tool/result event through the
  * presenters registered at this moment; every other event type gets none. A
  * result's presenter needs its call's parsed args — `argsFor` supplies them
@@ -685,27 +709,28 @@ function matchesQuestions(payload: QuestionResponsePayload, pending: PendingQues
 function viewFor(
   ctx: Context,
   event: SessionEvent,
-  argsFor: (callId: string) => unknown,
-  // Presenters live with the definitions, and definitions live in the scope
-  // chain: a preset registers its tools into its standing layer. A live agent
-  // is a scope whose chain passes through its preset; a cold read passes the
-  // preset's standing key directly — no agent, no resume. An undefined scope
-  // sees only the global layer, which is the pre-preset deployment shape.
+  argsFor: (callId: string) => PresentedToolCall | undefined,
+  // Legacy unkeyed calls still resolve a definition through the scope chain.
+  // Keyed calls ignore this value and address the process-global table exactly.
   scope?: ScopeKey,
 ): ToolEventView | undefined {
   try {
     if (event.type === 'tool/call') {
-      const { name, arguments: raw } = event.data as ToolCallData
-      const view = ctx.tools.get(name, scope)?.presentCall?.(JSON.parse(raw))
+      const { name, arguments: raw, presenterId } = event.data as ToolCallData
+      const args: unknown = JSON.parse(raw)
+      const view = presenterFor(ctx, {
+        name,
+        ...presenterId === undefined ? {} : { presenterId },
+      }, scope)?.presentCall?.(args)
       return view === undefined ? undefined : { for: 'call', view }
     }
     if (event.type === 'tool/result') {
       const { message, meta } = event.data
       const [result] = message.content
       const callId = message.source.callId
-      const call = argsFor(callId) as { name: string; args: unknown } | undefined
+      const call = argsFor(callId)
       if (call === undefined) return undefined
-      const view = ctx.tools.get(call.name, scope)?.presentResult?.(call.args, {
+      const view = presenterFor(ctx, call, scope)?.presentResult?.(call.args, {
         content: result.content,
         isError: result.isError === true,
         ...meta === undefined ? {} : { meta },
@@ -726,14 +751,18 @@ function viewFor(
  * window — a cross-page pairing soft-falls to no view) and by live-path table
  * misses after a reconnect-eviction.
  */
-function backscanArgs(events: readonly SessionEvent[], callId: string): { name: string; args: unknown } | undefined {
+function backscanArgs(events: readonly SessionEvent[], callId: string): PresentedToolCall | undefined {
   for (let i = events.length - 1; i >= 0; i--) {
     const event = events[i] as SessionEvent
     if (event.type !== 'tool/call') continue
     const data = event.data as ToolCallData
     if (data.callId !== callId) continue
     try {
-      return { name: data.name, args: JSON.parse(data.arguments) }
+      return {
+        name: data.name,
+        args: JSON.parse(data.arguments),
+        ...data.presenterId === undefined ? {} : { presenterId: data.presenterId },
+      }
     } catch {
       // Unparseable stored arguments: same soft-fall as a live parse failure.
       return undefined
@@ -3368,15 +3397,19 @@ export function createApiProxy(ctx: Context, defaults: ApiProxyDefaults): ApiPro
         // Per-session open-call table for result-view pairing. Bounded by the
         // per-turn call count: entries clear on turn/end; a table miss (stream
         // opened mid-turn) backscans the session's in-memory events instead.
-        const openCalls = new Map<SessionId, Map<string, { name: string; args: unknown }>>()
+        const openCalls = new Map<SessionId, Map<string, PresentedToolCall>>()
         const disposers = [
           ctx.on('session/event', (session: Session, event: SessionEvent) => {
             if (event.type === 'tool/call') {
               const data = event.data as ToolCallData
               try {
                 let table = openCalls.get(session.id)
-                if (table === undefined) openCalls.set(session.id, table = new Map<string, { name: string; args: unknown }>())
-                table.set(data.callId, { name: data.name, args: JSON.parse(data.arguments) })
+                if (table === undefined) openCalls.set(session.id, table = new Map<string, PresentedToolCall>())
+                table.set(data.callId, {
+                  name: data.name,
+                  args: JSON.parse(data.arguments),
+                  ...data.presenterId === undefined ? {} : { presenterId: data.presenterId },
+                })
               } catch {
                 // Unparseable model arguments: leave the table unset; the result view soft-falls.
               }

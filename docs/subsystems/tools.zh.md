@@ -8,7 +8,7 @@
 
 ## `ToolDefinition` — 一个已注册的工具
 
-由一个 `ToolSchema`（面向模型的字段）、必需的规范输出声明、`execute` 函数、仅供宿主使用的调度器元数据、可选的最终内容回调和可选 UI 展示函数组成。注册表持有这些定义，循环通过它们分派调用。注册表的 `schemas()` 通过显式允许列表构建面向模型的 `ToolSchema[]`；`output`/`execute`/`finalizeContent`/`timeoutMs`/`isConcurrencySafe`/`presentCall`/`presentResult` 绝不能泄漏到模型请求中。
+由一个 `ToolSchema`（面向模型的字段）、必需的规范输出声明、`execute` 函数、仅供宿主使用的调度器元数据、可选的最终内容回调，以及持久展示转换器身份或内联 UI 展示函数二选一组成。注册表持有这些定义，循环通过它们分派调用。注册表的 `schemas()` 通过显式允许列表构建面向模型的 `ToolSchema[]`；`output`/`execute`/`finalizeContent`/`timeoutMs`/`isConcurrencySafe`/`presenterId`/`presentCall`/`presentResult` 绝不能泄漏到模型请求中。
 
 ```ts type-equiv
 /** Tool-owned canonical output contract used after the body returns a JSON value. */
@@ -72,6 +72,12 @@ interface ToolDefinition extends ToolSchema {
    * @returns Whether this call may join a parallel group.
    */
   isConcurrencySafe?(args: unknown): boolean
+  /**
+   * Stable process-global presenter identity persisted with direct calls.
+   * Mutually exclusive with inline `presentCall` and `presentResult`; the
+   * referenced presenter must already exist when this definition registers.
+   */
+  readonly presenterId?: ToolPresenterId
   /**
    * Optional: how to present the PENDING state of one call in a UI, derived from
    * the call's `args` (parsed arguments, `unknown` — the tool validates/narrows
@@ -148,7 +154,7 @@ type InferArgs<S> = InferProperties<S, []>
 
 `defineTool({ name, description, parameters, output, execute, … })` 将参数推导与 `parameterSchemaSpecToJsonSchema()` 和 `validateArgs()` 绑定，并将 `execute`/`render`/`presentationMeta` 与 `InferValue<OutputSchema>` 绑定。schema 记录只包含自有且可枚举的字符串键，schema 数组是稠密的内建数组，因此推导、编译与校验观察到的是同一份声明。精确推导保持到 16 层容器，之后放宽为 `JsonValue`；运行时校验仍会继续遍历完整 schema。`valueSchemaSpecToJsonSchema()` 通过同一套已强制执行的原始子集编译输出声明。参数不匹配时抛出 `ToolArgsError`（`INVALID_ARGS`）；函数体或后置策略产生的值无效时抛出 `ToolOutputError`（`INVALID_TOOL_OUTPUT`）。两者都经由常规工具错误路径处理。原始 JSON Schema 默认保持开放；不支持的关键字会被拒绝，而不会在未强制执行的情况下获准进入。
 
-注册是一项受信任的同进程约定。注册表以 readonly 输入借用已类型化定义，要求它声明 `output`，校验其原始 schema，并检查 `timeoutMs` 必须为正有限值等语义要求；`schemas()` 在构建请求时生成面向模型的投影，使执行和展示共享同一份已解析定义，而不会将回调泄漏到协议上。
+注册是一项受信任的同进程约定。注册表以 readonly 输入借用已类型化定义，要求它声明 `output`，校验其原始 schema，并检查 `timeoutMs` 必须为正有限值等语义要求。`presenterId` 必须已在进程全局展示转换器注册表中解析成功，且不能与内联展示回调共存。`schemas()` 在构建请求时生成面向模型的投影，使执行和展示共享同一份已解析定义，而不会将回调或展示转换器身份泄漏到协议上。
 
 ## `ToolRestriction` — 单个作用域对其继承内容的实时过滤器
 
@@ -310,6 +316,8 @@ interface ToolDispatchExecution extends Omit<ToolExecution, 'signal'> {
 
 `ToolExecutionToken` 是不透明的运行时 `Symbol`，仅用于身份比较。策略执行前，`execute()` 会物化并冻结参数、拒绝非 JSON 输入并分配 token。身份字段、调用方必需的 signal 和可选的 parent token 均保持 readonly。`ToolDispatchExecution` 包装层可以替换 signal 但不能移除；注册表会在调用工具函数体前重新融合调用方的 signal。最终观察者接收冻结的执行身份。
 
+由 symbol 定位的 scheduler 会在 loop 追加持久调用开始事件之前，同步捕获精确的可见 `ToolDefinition` 对象及其 `presenterId`。有序 prepare 随后消费这个不透明 start。如果 session observer、异步等待的 pre-policy hook 或后续依赖定义的规范化阶段替换或移除该名称，对象身份检查会使调用以 `UNKNOWN_TOOL` 失败；同名定义即使携带相同展示转换器 id，也不能在已捕获身份下执行或投影输出。原定义已快照的 `finalizeContent` 仍负责对这次失败进行末端整形。
+
 `ToolGuard` 是感知作用域的最终预分派策略。其返回类型有意不包含 allow 结果：`undefined` 保留 waterfall 的决策，而返回的 reason 只能缩减权限，因此后续监听器无法撤销它。
 
 ```ts type-equiv
@@ -458,7 +466,26 @@ type ObjectJsonSchema = JsonSchemaNode & { type: 'object' }
 
 ## 工具展示 UI 词汇
 
-工具希望其调用在 UI 中如何呈现（编辑器工具调用卡片、CLI（命令行界面）日志行），提供方无关，使工具在不依赖任何客户端协议的情况下描述自身。`presentCall`/`presentResult` 返回一个 **`card` 标签的渲染意图**——一个可辨识联合类型，UI 桥接层据此分发：
+工具希望其调用在 UI 中如何呈现（编辑器工具调用卡片、CLI（命令行界面）日志行），提供方无关，使工具在不依赖任何客户端协议的情况下描述自身。内联 `presentCall`/`presentResult` 或已注册的 `ToolPresenter` 返回一个 **`card` 标签的渲染意图**——一个可辨识联合类型，UI 桥接层据此分发：
+
+```ts type-equiv
+/** Stable identity of one process-global tool presenter. */
+type ToolPresenterId = Branded<'ToolPresenterId'>
+```
+
+```ts type-equiv
+/** Pure replay callbacks registered independently of a scoped tool definition. */
+interface ToolPresenter {
+  /** Render one pending call from its durable arguments. */
+  presentCall?(args: unknown): ToolCallView | undefined
+  /** Render one completed call from its durable arguments and result. */
+  presentResult?(args: unknown, result: ToolResult): ToolResultView | undefined
+}
+```
+
+`ToolPresenterId(id)` 为拥有方选择的稳定字符串添加品牌。无作用域宿主插件先通过 `ctx.tools.registerPresenter()` 注册纯回调，再注册任何引用该 id 的定义；作用域内展示转换器注册、重复 id、未知引用以及 id 与内联回调混用都会失败。注册与 dispose 都会发出 `tools/change`，dispose 由调用 fiber 拥有。`defineToolPresenter(parameters, presenter)` 推导独立回调的参数类型，并在调用前软校验持久参数，因此较旧或发生漂移的记录会返回 `undefined`，而不会在错误的类型假设下调用代码。
+
+对于带键的直接调用，循环把原始展示转换器 id 持久化在 `tool/call` 内。ApiProxy 的实时投影和冷回放都解析这个精确的进程全局 id；如果该 id 未知，投影会有意不返回专用视图，并且**不得**回退到当前同名定义。旧的无键记录保留作用域／名称解析，包括从当前带键定义委托到其已注册展示转换器。因此，稳定 id 对语义而非部署进行版本化：参数或视图契约出现不兼容变更时应铸造新 id，避免给旧调用贴上错误标签。
 
 - `ToolCallView`（待执行）：`{ card: 'generic', title, kind?, rawInput?, content?, locations? }`（默认卡片；`locations` 是 `{ path, line? }[]`，表示调用读取/修改的文件，供编辑器跟随）、`{ card: 'terminal', title, description?, cwd? }`（shell 命令→终端卡片）、或 `{ card: 'diff', title, diffs, locations? }`（文件创建/修改→行内 diff 卡片；`diffs` 是 `{ path, oldText, newText }[]`，新文件时 `oldText: null`）。
 - `ToolResultView`（已完成）：`{ card: 'generic', title?, content? }`、`{ card: 'terminal', title?, output?, exitCode?, signal? }`（捕获的运行输出 + 退出状态；有能力的 UI 显示退出状态标签，其他 UI 可以派生围栏 ` ```console ` 回退）、`{ card: 'diff', title?, diffs }`（已完成的文件变更→要展示的变更，通常是从变更前后内容计算出带上下文行的已应用 hunk，或在没有前像时的整文件 diff）、`{ card: 'search', shape, title?, truncated, total, … }`（已完成的发现型搜索→`shape: 'matches'`（grep）为按文件分组的匹配，`shape: 'paths'`（glob）为扁平路径列表；`truncated`/`total` 报告内联结果是否被截断，使 UI 永不把部分结果当作完整结果呈现；该视图不携带结果文本——无 search 卡片的 UI 回退到原始结果内容）、`{ card: 'read', title?, path, offset, lines, totalLines, lang?, content? }`（已完成的文件读取→带行号、可选语法高亮的代码视图；`offset` 是窗口请求的 1-based 起始行，即使 `lines` 为空也保留；`lang` 是从扩展名推得的语言提示，`content` 是无读取能力的 UI 回退时使用的去信封文本）、或 `{ card: 'web', kind: 'search' | 'fetch', title?, … }`（已完成的 web 检索；`kind: 'search'` 携带结构化的 `sources`/`answer?`/`truncated`，`kind: 'fetch'` 携带 `url`/`statusCode`/`truncated`，不具备 `web` 能力的 UI 回退到原始结果内容——正文不会重复进视图）。已完成视图会替换待执行视图，因此变更工具即使与调用时的片段重复也要返回 diff 结果；搜索和 web 检索都没有 `card` 的调用时对应视图（其 pending 状态保持为 generic 卡片，因为结构化结果只在 `execute` 之后才存在）。
@@ -494,6 +521,24 @@ Tool registry and execution pipeline. Scoped registrations shadow globals; one v
  * @returns the exact disposer that restores the deployment default.
  */
 presentAs(mode: ToolPresentationMode): () => void
+
+/**
+ * Register one pure presenter in the process-global replay table. Presenter
+ * identities cannot be scoped because a cold log has no live agent scope;
+ * the calling fiber still owns disposal for HMR and plugin teardown.
+ * @param id - stable identity persisted on calls using this presenter.
+ * @param presenter - pure replay callbacks.
+ * @returns the exact disposer that unregisters this presenter.
+ */
+registerPresenter(id: ToolPresenterId, presenter: ToolPresenter): () => void
+
+/**
+ * Resolve one exact process-global presenter identity without tool-name or
+ * scope fallback.
+ * @param id - durable presenter identity.
+ * @returns the registered presenter, or `undefined` when its owner is absent.
+ */
+getPresenter(id: ToolPresenterId): ToolPresenter | undefined
 
 /**
  * Register globally or in the calling agent scope. Scoped tools shadow

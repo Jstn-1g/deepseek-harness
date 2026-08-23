@@ -278,9 +278,19 @@ export interface SessionEventMap {
   /**
    * The model requested one tool invocation: `name` with the raw `arguments`
    * JSON string exactly as the model produced it (unparsed). `callId` pairs the
-   * call with its `tool/result`.
+   * call with its `tool/result`. `presenterId`, when present, is the raw stable
+   * identity of the process-global presenter selected when the call was logged;
+   * replay treats an unknown keyed identity as generic instead of resolving a
+   * same-named current tool. Older unkeyed records retain name-based lookup.
    */
-  'tool/call': { turn: number; step: number; callId: CallId; name: string; arguments: string }
+  'tool/call': {
+    turn: number
+    step: number
+    callId: CallId
+    name: string
+    arguments: string
+    presenterId?: string
+  }
   /**
    * A completed tool call's model-facing result, optional internal failure
    * identity, and optional tool-private `meta` presentation payload. `meta` is

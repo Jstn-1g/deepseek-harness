@@ -18,7 +18,13 @@ import type { CodeRuntime } from '@deepseek-ai/dsh-code-runtime'
 // Type-only: makes `ctx.get('approval')` resolve to the ApprovalService
 // augmentation. The seam stays optional at runtime — see `serviceAsk`.
 import type {} from '@deepseek-ai/dsh-user-approval'
-import type { ToolCallView, ToolResultView } from './presentation.ts'
+import type {
+  ToolCallView,
+  ToolPresenter,
+  ToolPresenterId,
+  ToolResult,
+  ToolResultView,
+} from './presentation.ts'
 import { assertSupportedJsonSchema, validateJsonSchemaValue } from './json-schema.ts'
 import type { JsonSchemaNode } from './json-schema.ts'
 import { createRunCodeTool, RUN_CODE_NAME, SDK_SECTION_ORDER } from './code-mode.ts'
@@ -64,6 +70,7 @@ const SDK_RENDERERS: Record<string, (schemas: ToolSdkSchema[]) => string> = {
 
 export {
   defineTool,
+  defineToolPresenter,
   valueSchemaSpecToJsonSchema,
   parameterSchemaSpecToJsonSchema,
   validateArgs,
@@ -105,6 +112,7 @@ export { CodeRunFailedError, RUN_CODE_NAME } from './code-mode.ts'
 export { jsonSchemaToTs, renderToolsSdk } from './ts-types.ts'
 export { jsonSchemaToPy, renderToolsSdkPy } from './py-types.ts'
 export { defineContentToolFixture, type ContentToolFixtureOptions } from './testing.ts'
+export { ToolPresenterId } from './presentation.ts'
 
 // The render-intent vocabulary a tool declares via `presentCall`/`presentResult`
 // lives in its own UI-facing module; re-export it so `@deepseek-ai/dsh-tools`
@@ -114,6 +122,9 @@ export type {
   FileLocation,
   FileDiff,
   ReadFileLine,
+  ToolPresenter,
+  TypedToolPresenter,
+  ToolResult,
   ToolCallView,
   GenericCallView,
   TerminalCallView,
@@ -268,6 +279,12 @@ export interface ToolDefinition extends ToolSchema {
    */
   isConcurrencySafe?(args: unknown): boolean
   /**
+   * Stable process-global presenter identity persisted with direct calls.
+   * Mutually exclusive with inline `presentCall` and `presentResult`; the
+   * referenced presenter must already exist when this definition registers.
+   */
+  readonly presenterId?: ToolPresenterId
+  /**
    * Optional: how to present the PENDING state of one call in a UI, derived from
    * the call's `args` (parsed arguments, `unknown` — the tool validates/narrows
    * its own input). Returns a {@link ToolCallView} (a `card`-tagged render intent),
@@ -285,20 +302,6 @@ export interface ToolDefinition extends ToolSchema {
    * for the same replay reason.
    */
   presentResult?(args: unknown, result: ToolResult): ToolResultView | undefined
-}
-
-/** The completed outcome handed to {@link ToolDefinition.presentResult}. */
-export interface ToolResult {
-  /** The final model-facing content (or the rendered error text on failure). */
-  content: ContentBlock[]
-  /** Whether the call failed. */
-  isError: boolean
-  /**
-   * The tool-private presentation payload projected by its output declaration
-   * and threaded verbatim from the `tool/result` event. Absent when the tool
-   * declared no projector or the call was nested under a composite transport.
-   */
-  meta?: JsonValue
 }
 
 declare const toolExecutionTokenBrand: unique symbol
@@ -443,14 +446,26 @@ export type ScheduledToolDispatch =
   | { kind: 'final-result'; result: ToolExecutionResult }
 
 /**
+ * Opaque scheduler-owned call start. The agent loop logs `presenterId` from
+ * this exact resolution, then returns the token to {@link ToolRuntimeScheduler.prepare}.
+ * @internal
+ */
+export interface ScheduledToolStart {
+  /** Stable presenter identity captured with the definition that may execute. */
+  readonly presenterId?: ToolPresenterId
+}
+
+/**
  * Symbol-keyed scheduler view that keeps pre/post policy ordered while
  * overlapping dispatch. Ordinary callers use {@link ToolRuntime.execute};
  * this is not a plugin extension point.
  * @internal
  */
 export interface ToolRuntimeScheduler {
-  /** Materialize input, run the ordered pre-execute/guard gate, and decide what stage follows. */
-  prepare(exec: ToolExecutionInput): Promise<ScheduledToolPreparation>
+  /** Capture the exact definition identity and presenter before a durable start event is appended. */
+  start(exec: ToolExecutionInput): ScheduledToolStart
+  /** Materialize a captured start, run the ordered pre-execute/guard gate, and decide what follows. */
+  prepare(start: ScheduledToolStart): Promise<ScheduledToolPreparation>
   /** Run only the around-dispatch/body stage. */
   dispatch(exec: ToolRunContext): Promise<ScheduledToolDispatch>
   /** Run post-execute and definition-owned content finalization, then materialize and notify. */
@@ -765,6 +780,20 @@ interface ToolCancellationState {
   bodyInvoked: boolean
 }
 
+/** Exact registry resolution captured synchronously before a call-start event. */
+interface ToolStartState {
+  readonly callId: CallId
+  readonly rootCallId: CallId | undefined
+  readonly name: string
+  readonly argumentsSource: ToolExecutionInput
+  readonly agent: Agent | undefined
+  readonly parent: ToolExecutionToken | undefined
+  readonly signal: AbortSignal
+  readonly visible: ToolDefinition | undefined
+  readonly definition: ToolDefinition | undefined
+  readonly collapsed: boolean
+}
+
 /** One dispatch-scoped fused signal plus listener cleanup after the body settles. */
 interface FusedToolSignal {
   readonly signal: AbortSignal
@@ -794,7 +823,8 @@ export class ToolRuntime extends Service {
 
   /** Internal staged view consumed by `dsh-agent-loop`'s parallel scheduler. */
   readonly [TOOL_RUNTIME_SCHEDULER]: ToolRuntimeScheduler = {
-    prepare: exec => this.prepareScheduledExecution(exec),
+    start: exec => this.startScheduledExecution(exec),
+    prepare: start => this.prepareScheduledExecution(start),
     dispatch: exec => this.dispatchScheduledExecution(exec),
     finalize: (exec, result) => this.finalizeScheduledExecution(exec, result),
     finish: (exec, result) => this.finishScheduledExecution(exec, result),
@@ -808,10 +838,17 @@ export class ToolRuntime extends Service {
   private cancellationStates = new WeakMap<ToolRunContext, ToolCancellationState>()
   /** Definition-owned final content transform snapshotted before policy begins. */
   private contentFinalizers = new WeakMap<ToolRunContext, ToolDefinition['finalizeContent']>()
+  /** Opaque start tokens waiting to enter the ordered preparation lane. */
+  private scheduledStarts = new WeakMap<ScheduledToolStart, ToolStartState>()
+  /** Exact start identity carried through every definition-dependent stage. */
+  private executionIdentities = new WeakMap<ToolRunContext, ToolStartState>()
   private readonly layers = new ScopedLayers(
     scope => new ToolLayer(scope),
     () => { this.ctx.emit('tools/change') },
   )
+  /** Pure replay presenters keyed independently of scoped tool-name layers. */
+  private readonly presenters = new NamedEntries<ToolPresenter>(id =>
+    new Error(`tool presenter "${id}" is already registered`))
   /** Presentation for scopes that declare none; {@link presentAs} shadows it per scope. */
   private readonly defaultMode: ToolPresentationMode
   private readonly maxParallelSubCalls: number
@@ -1029,6 +1066,41 @@ export class ToolRuntime extends Service {
   }
 
   /**
+   * Register one pure presenter in the process-global replay table. Presenter
+   * identities cannot be scoped because a cold log has no live agent scope;
+   * the calling fiber still owns disposal for HMR and plugin teardown.
+   * @param id - stable identity persisted on calls using this presenter.
+   * @param presenter - pure replay callbacks.
+   * @returns the exact disposer that unregisters this presenter.
+   */
+  registerPresenter(id: ToolPresenterId, presenter: ToolPresenter): () => void {
+    const ctx = this.ctx
+    if (scopeOf(ctx) !== undefined) {
+      throw new Error('tools.registerPresenter() requires an unscoped host context: presenter identities are process-global replay state')
+    }
+    const dispose = ctx.effect(function* (this: ToolRuntime) {
+      const undo = this.presenters.insert(id, presenter)
+      yield () => {
+        undo()
+        ctx.emit('tools/change')
+      }
+      ctx.emit('tools/change')
+    }.bind(this), 'tools.registerPresenter()')
+    // oxlint-disable-next-line typescript/no-misused-promises -- exact synchronous disposer preserves Cordis effect identity
+    return dispose
+  }
+
+  /**
+   * Resolve one exact process-global presenter identity without tool-name or
+   * scope fallback.
+   * @param id - durable presenter identity.
+   * @returns the registered presenter, or `undefined` when its owner is absent.
+   */
+  getPresenter(id: ToolPresenterId): ToolPresenter | undefined {
+    return this.presenters.get(id)
+  }
+
+  /**
    * Register globally or in the calling agent scope. Scoped tools shadow
    * globals; duplicates within one layer and the reserved `run_code` name fail.
    * @param definition - tool schema, execution, and optional finalization/presentation callbacks.
@@ -1036,6 +1108,15 @@ export class ToolRuntime extends Service {
    */
   register(definition: ToolDefinition): () => void {
     const name = definition.name
+    const presenterId = definition.presenterId
+    if (presenterId !== undefined) {
+      if (definition.presentCall !== undefined || definition.presentResult !== undefined) {
+        throw new TypeError(`tool "${name}" cannot combine presenterId with inline presentCall/presentResult callbacks`)
+      }
+      if (this.presenters.get(presenterId) === undefined) {
+        throw new Error(`tool "${name}" references unknown presenter "${presenterId}"; register it first with tools.registerPresenter()`)
+      }
+    }
     const output = (definition as Partial<ToolDefinition>).output
     if (output === undefined || typeof output !== 'object'
       || typeof output.render !== 'function'
@@ -1340,7 +1421,8 @@ export class ToolRuntime extends Service {
    * @returns the materialized final result.
    */
   async execute(exec: ToolExecutionInput): Promise<ToolExecutionResult> {
-    return this.prepareExecution(exec, prepared => this.completeScheduledExecution(prepared))
+    const start = this.startScheduledExecution(exec)
+    return this.prepareExecution(start, prepared => this.completeScheduledExecution(prepared))
   }
 
   private async completeScheduledExecution(prepared: ScheduledToolPreparation): Promise<ToolExecutionResult> {
@@ -1361,15 +1443,93 @@ export class ToolRuntime extends Service {
     }
   }
 
-  private createExecution(exec: ToolExecutionInput): ScheduledToolPreparation | { kind: 'ready'; exec: MutableToolRunContext } {
-    const deferredContexts: UserMessage[] = []
-    const token = createExecutionToken()
+  /**
+   * Capture the exact visible/executable definition before a caller appends its
+   * durable start event. No argument getter or extension callback runs here.
+   */
+  private startScheduledExecution(exec: ToolExecutionInput): ScheduledToolStart {
+    // Read identity getters once. Arguments are deliberately NOT read here:
+    // createExecution owns their single materialization inside its error boundary.
     const callId = exec.callId
-    const rootCallId = exec.rootCallId ?? callId
+    const rootCallId = exec.rootCallId
     const name = exec.name
     const agent = exec.agent
     const parent = exec.parent
     const signal = exec.signal
+    const visible = this.get(name, agent)
+    const collapsed = visible !== undefined
+      && this.collapses(name, agent, parent !== undefined)
+    const state: ToolStartState = {
+      callId,
+      rootCallId,
+      name,
+      argumentsSource: exec,
+      agent,
+      parent,
+      signal,
+      visible,
+      definition: collapsed ? undefined : visible,
+      collapsed,
+    }
+    const presenterId = visible?.presenterId
+    const start: ScheduledToolStart = Object.freeze(
+      presenterId === undefined ? {} : { presenterId },
+    )
+    this.scheduledStarts.set(start, state)
+    return start
+  }
+
+  /** Consume one opaque start exactly once. */
+  private consumeScheduledStart(start: ScheduledToolStart): ToolStartState {
+    const state = this.scheduledStarts.get(start)
+    if (state === undefined) {
+      throw new Error('tool registry scheduler invariant violated: unknown or already prepared start')
+    }
+    this.scheduledStarts.delete(start)
+    return state
+  }
+
+  /** Whether the live registry still resolves the exact start-time identity. */
+  private startIdentityIsCurrent(state: ToolStartState): boolean {
+    const visible = this.get(state.name, state.agent)
+    const collapsed = visible !== undefined
+      && this.collapses(state.name, state.agent, state.parent !== undefined)
+    const definition = collapsed ? undefined : visible
+    return visible === state.visible
+      && definition === state.definition
+      && collapsed === state.collapsed
+  }
+
+  /** Read the captured identity for a runtime-minted execution. */
+  private identityFor(exec: ToolRunContext): ToolStartState {
+    const identity = this.executionIdentities.get(exec)
+    /* v8 ignore next -- only registry-minted executions reach staged methods */
+    if (identity === undefined) {
+      throw new Error('tool registry scheduler invariant violated: missing execution identity')
+    }
+    return identity
+  }
+
+  /** Whether a runtime-minted execution no longer resolves its start identity. */
+  private executionIdentityWasRevoked(exec: ToolRunContext): boolean {
+    const identity = this.identityFor(exec)
+    return !this.startIdentityIsCurrent(identity)
+  }
+
+  /** Resolve only the exact captured definition; same-name replacements fail. */
+  private requireCurrentDefinition(exec: ToolRunContext): ToolDefinition {
+    const identity = this.identityFor(exec)
+    if (this.executionIdentityWasRevoked(exec) || identity.definition === undefined) {
+      throw new ToolNotFoundError(exec.name)
+    }
+    return identity.definition
+  }
+
+  private createExecution(state: ToolStartState): ScheduledToolPreparation | { kind: 'ready'; exec: MutableToolRunContext } {
+    const deferredContexts: UserMessage[] = []
+    const token = createExecutionToken()
+    const { callId, name, agent, parent, signal } = state
+    const rootCallId = state.rootCallId ?? callId
     // Distinguish a mode-collapsed call (visible in the scope, denied only by
     // the `code` collapse) from a genuinely unknown tool. A collapsed call is
     // deterministically denied, so it terminates BEFORE the extensible policy
@@ -1377,8 +1537,8 @@ export class ToolRuntime extends Service {
     // observe — or worse, approve — a call that can only fail. An unknown tool
     // keeps the historical dispatch-stage `UNKNOWN_TOOL` path so policy
     // listeners still see every name that reaches the registry.
-    const visible = this.get(name, agent)
-    const collapsed = visible !== undefined && this.collapses(name, agent, parent !== undefined)
+    const { visible, collapsed } = state
+    let revoked = !this.startIdentityIsCurrent(state)
     const concludingExecutions = this.concludingExecutions
     const base = {
       token,
@@ -1409,17 +1569,28 @@ export class ToolRuntime extends Service {
     const finalizerFor = (): ToolDefinition['finalizeContent'] | undefined =>
       collapsed && !signal.aborted ? undefined : capturedFinalizer
     try {
-      const detached = snapshotJsonValue(exec.arguments)
+      const detached = snapshotJsonValue(state.argumentsSource.arguments)
       if (detached === undefined) {
         throw new TypeError('tool execution arguments must be losslessly JSON-serializable')
       }
       const execution: MutableToolRunContext = { ...base, arguments: deepFreeze(detached) }
+      this.executionIdentities.set(execution, state)
       this.deferredContexts.set(execution, deferredContexts)
       this.contentFinalizers.set(execution, finalizerFor())
       this.cancellationStates.set(execution, {
         callerSignal: signal,
         bodyInvoked: false,
       })
+      revoked ||= !this.startIdentityIsCurrent(state)
+      if (revoked) {
+        return {
+          kind: 'final-result',
+          exec: execution,
+          result: signal.aborted
+            ? toolAbortedBeforeDispatchResult()
+            : toolErrorResult(new ToolNotFoundError(name)),
+        }
+      }
       if (collapsed) {
         // The collapse denies the call before the policy pipeline, but a
         // pre-dispatch abort still keeps the established cancellation
@@ -1445,6 +1616,7 @@ export class ToolRuntime extends Service {
       return { kind: 'ready', exec: execution }
     } catch (error: unknown) {
       const execution: MutableToolRunContext = { ...base, arguments: undefined }
+      this.executionIdentities.set(execution, state)
       this.contentFinalizers.set(execution, finalizerFor())
       return { kind: 'final-result', exec: execution, result: toolErrorResult(error) }
     }
@@ -1452,19 +1624,19 @@ export class ToolRuntime extends Service {
 
   /**
    * Run the ordered pre-execute and monotonic guard stages for the scheduler.
-   * @param input - the caller-supplied execution input.
+   * @param start - the opaque start token returned by the scheduler's synchronous start stage.
    * @returns the prepared execution plus the next scheduler stage.
    * @internal
    */
-  private async prepareScheduledExecution(input: ToolExecutionInput): Promise<ScheduledToolPreparation> {
-    return this.prepareExecution(input, prepared => prepared)
+  private async prepareScheduledExecution(start: ScheduledToolStart): Promise<ScheduledToolPreparation> {
+    return this.prepareExecution(start, prepared => prepared)
   }
 
   private async prepareExecution<T>(
-    input: ToolExecutionInput,
+    start: ScheduledToolStart,
     next: (prepared: ScheduledToolPreparation) => T | PromiseLike<T>,
   ): Promise<T> {
-    const created = this.createExecution(input)
+    const created = this.createExecution(this.consumeScheduledStart(start))
     if (created.kind !== 'ready') return next(created)
     const exec = created.exec
     if (this.callerCancelled(exec)) {
@@ -1499,6 +1671,9 @@ export class ToolRuntime extends Service {
       }
       if (this.callerCancelled(exec)) {
         return await next({ kind: 'post-result', exec, result: toolAbortedBeforeDispatchResult() })
+      }
+      if (this.executionIdentityWasRevoked(exec)) {
+        return await next({ kind: 'post-result', exec, result: toolErrorResult(new ToolNotFoundError(exec.name)) })
       }
       return await next({ kind: 'dispatch', exec })
     } catch (error: unknown) {
@@ -1543,8 +1718,7 @@ export class ToolRuntime extends Service {
     }
     exec.signal = signal
     try {
-      const tool = this.resolveExecution(exec.name, exec.agent, exec.parent !== undefined)
-      if (!tool) throw new ToolNotFoundError(exec.name)
+      const tool = this.requireCurrentDefinition(exec)
       state.bodyInvoked = true
       const returned = await tool.execute(exec.arguments, exec)
       const result = this.createSuccessResult(exec, tool, returned)
@@ -1739,7 +1913,7 @@ export class ToolRuntime extends Service {
    * blocking decision explicitly supplied.
    * Runs inside `execute`'s outer try/catch (a throwing listener → isError).
    */
-  private async postExecute(exec: ToolExecution, result: ToolExecutionResult): Promise<ToolExecutionResult> {
+  private async postExecute(exec: ToolRunContext, result: ToolExecutionResult): Promise<ToolExecutionResult> {
     const decision = await this.ctx.waterfall(
       scopeTarget(this, exec.agent), 'tools/post-execute', exec, result,
       () => Promise.resolve<PostToolDecision>({ kind: 'accept' }),
@@ -1765,8 +1939,7 @@ export class ToolRuntime extends Service {
       if (result.isError) {
         throw new TypeError('tools/post-execute cannot replace the value of a failed result')
       }
-      const tool = this.resolveExecution(exec.name, exec.agent, exec.parent !== undefined)
-      if (tool === undefined) throw new ToolNotFoundError(exec.name)
+      const tool = this.requireCurrentDefinition(exec)
       const replaced = this.createSuccessResult(exec, tool, decision.value)
       return this.markCanonical(exec, {
         ...replaced,
@@ -1823,7 +1996,7 @@ export class ToolRuntime extends Service {
   }
 
   /** Normalize an around-dispatch wrapper's authored result through the owning output contract. */
-  private normalizeDispatchResult(exec: ToolExecution, result: ToolExecutionResult): ToolExecutionResult {
+  private normalizeDispatchResult(exec: ToolRunContext, result: ToolExecutionResult): ToolExecutionResult {
     if (this.canonicalResults.get(result) === exec.token) return result
     if (result.isError) {
       return this.markCanonical(exec, {
@@ -1834,8 +2007,7 @@ export class ToolRuntime extends Service {
         ...result.additionalContexts !== undefined ? { additionalContexts: result.additionalContexts } : {},
       })
     }
-    const tool = this.resolveExecution(exec.name, exec.agent, exec.parent !== undefined)
-    if (tool === undefined) throw new ToolNotFoundError(exec.name)
+    const tool = this.requireCurrentDefinition(exec)
     const normalized = this.createSuccessResult(exec, tool, result.value)
     return this.markCanonical(exec, {
       ...normalized,

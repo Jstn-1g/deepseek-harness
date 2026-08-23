@@ -35,8 +35,8 @@ const testsDir = dirOf(import.meta.url)
 const snapshotsDir = join(testsDir, 'snapshots')
 const liveConfig = join(testsDir, '..', 'cordis.yml')
 const replayConfig = join(testsDir, '..', 'cordis.snapshot.yml')
-const minimalLiveConfig = join(testsDir, '..', 'minimal.cordis.yml')
-const minimalReplayConfig = join(testsDir, '..', 'minimal.snapshot.cordis.yml')
+const persistentToolsLiveConfig = join(testsDir, 'fixtures', 'persistent-tools', 'cordis.yml')
+const persistentToolsReplayConfig = join(testsDir, 'fixtures', 'persistent-tools', 'cordis.snapshot.yml')
 const runtimeBin = fileURLToPath(new URL('../../../packages/examples/jsonrpc-demo/src/bin.ts', import.meta.url))
 const repoTsconfig = fileURLToPath(new URL('../../../tsconfig.json', import.meta.url))
 
@@ -107,7 +107,7 @@ const SCENARIOS: SdkScenario[] = [
     prompt: 'Prove that bash state persists. Then create {{cwd}}/note.txt with a tab-indented line, view it, replace that literal tab-indented line, and make the persistent shell exit with code 9.',
     sessionId: 'persistent-tools-snapshot',
     children: 0,
-    configs: { live: minimalLiveConfig, replay: minimalReplayConfig },
+    configs: { live: persistentToolsLiveConfig, replay: persistentToolsReplayConfig },
     environment: { DSH_SYSTEM_PROMPT: MINIMAL_SYSTEM_PROMPT },
     expectedFiles: { 'note.txt': 'target:\n\tnew\n' },
     expectedTools: { bash: ['command'], str_replace_editor: ['command', 'path'] },

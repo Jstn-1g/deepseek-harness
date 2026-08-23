@@ -534,6 +534,9 @@ export function createRunCodeTool(registry: ToolRuntime, options: RunCodeBridgeO
               reject(new Error(`run_code run is over (${String(runController.signal.reason)}); ${name} tool call abandoned`))
             },
             async start(): Promise<void> {
+              // Fence the exact definition before the durable start append;
+              // synchronous session observers may mutate the registry.
+              const started = scheduler.start(input)
               exec.agent?.session.append('tool/code-dispatch-start', {
                 rootCallId: exec.rootCallId,
                 parentCallId: exec.callId,
@@ -544,7 +547,7 @@ export function createRunCodeTool(registry: ToolRuntime, options: RunCodeBridgeO
               // Ordered prepare runs INSIDE the driver lane: the next entry's
               // pre-execute waits for this resolution, as under the native
               // scheduler. Only the launched body below overlaps.
-              const prepared = await scheduler.prepare(input)
+              const prepared = await scheduler.prepare(started)
               if (prepared.kind === 'dispatch') {
                 this.flight = scheduler.dispatch(prepared.exec).then((dispatchOutcome) => {
                   parked = { kind: dispatchOutcome.kind, exec: prepared.exec, result: dispatchOutcome.result }

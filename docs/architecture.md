@@ -81,6 +81,8 @@ turn/start
 turn/end
 ```
 
+Before each durable `tool/call` append, the tool scheduler synchronously captures the exact visible definition and its presenter identity. If that definition is disposed or replaced by a same-named object before a definition-dependent execution stage, the call fails closed instead of running the replacement under the captured identity.
+
 `turn/*`, `step/*`, `user/message`, `assistant/*`, and `tool/*` are durable session events; the rest are live extension points across three domains. `agent/pre-step`, `agent/request`, `llm/stream`, and the three `tools/*` events are waterfalls, whose listeners must call `next()` to delegate; `agent/turn-stopping` is serial and has no `next()`.
 
 Input reaches the driver through one inbox. Some messages wake it immediately; injected context waits in the inbox until another message does.

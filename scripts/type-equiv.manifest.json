@@ -841,6 +841,16 @@
       "source": "packages/core/tools/src/json-schema.ts"
     },
     {
+      "doc": "docs/subsystems/tools.md",
+      "symbol": "ToolPresenterId",
+      "source": "packages/core/tools/src/presentation.ts"
+    },
+    {
+      "doc": "docs/subsystems/tools.md",
+      "symbol": "ToolPresenter",
+      "source": "packages/core/tools/src/presentation.ts"
+    },
+    {
       "doc": "docs/subsystems/user-questions.md",
       "symbol": "AskUserQuestionOption",
       "source": "packages/interaction/user-questions/src/types.ts"

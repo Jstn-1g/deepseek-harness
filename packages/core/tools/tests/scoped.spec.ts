@@ -557,10 +557,12 @@ describe('scoped execution dispatch', () => {
     stopCapture()
     const acceptedSignal = new AbortController().signal
     const driftSignal = new AbortController().signal
+    const acceptedRootCallId = CallId('root-unstable-error')
     const forged = { fake: true } as unknown as ToolExecutionToken
-    const reads = { callId: 0, name: 0, arguments: 0, agent: 0, parent: 0, signal: 0 }
+    const reads = { callId: 0, rootCallId: 0, name: 0, arguments: 0, agent: 0, parent: 0, signal: 0 }
     const input = {
       get callId() { reads.callId += 1; return CallId('unstable-error') },
+      get rootCallId() { reads.rootCallId += 1; return acceptedRootCallId },
       get name() { reads.name += 1; return 't' },
       get arguments(): unknown { reads.arguments += 1; return { invalid: () => undefined } },
       get agent() { reads.agent += 1; return reads.agent === 1 ? key : driftAgent },
@@ -575,10 +577,11 @@ describe('scoped execution dispatch', () => {
     const result = await ctx.tools.execute(input)
 
     expect(result.isError).toBe(true)
-    expect(reads).toEqual({ callId: 1, name: 1, arguments: 1, agent: 1, parent: 1, signal: 1 })
+    expect(reads).toEqual({ callId: 1, rootCallId: 1, name: 1, arguments: 1, agent: 1, parent: 1, signal: 1 })
     expect(scopedObserved).toBe(1)
     expect(observed).toMatchObject({
       callId: CallId('unstable-error'),
+      rootCallId: acceptedRootCallId,
       name: 't',
       agent: key,
       parent,
@@ -589,7 +592,14 @@ describe('scoped execution dispatch', () => {
 
   it('normalizes a throwing arguments accessor without rereading it or losing the final notification', async () => {
     const ctx = await mount()
-    ctx.tools.register(tool('t'))
+    let finalizerCalls = 0
+    ctx.tools.register({
+      ...tool('t'),
+      finalizeContent() {
+        finalizerCalls += 1
+        return undefined
+      },
+    })
     let argumentReads = 0
     let observed = 0
     ctx.on('tools/result', (exec, result) => {
@@ -612,6 +622,7 @@ describe('scoped execution dispatch', () => {
     expect(result.isError).toBe(true)
     expect(result.content).toEqual([{ type: 'text', text: 'Error: getter exploded' }])
     expect(argumentReads).toBe(1)
+    expect(finalizerCalls).toBe(1)
     expect(observed).toBe(1)
   })
 

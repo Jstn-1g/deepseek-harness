@@ -1,0 +1,6 @@
+- id: base
+  name: '@deepseek-ai/cordis-plugin-include'
+  config:
+    path: ../../../minimal.snapshot.cordis.yml
+- id: durable-bash-presenter
+  name: ./durable-bash-presenter.mjs

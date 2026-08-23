@@ -3,9 +3,11 @@ import { Context } from '@deepseek-ai/cordis'
 import { createUserMessage, CallId, HarnessError, type ContentBlock  } from '@deepseek-ai/dsh-llm'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import type { Agent } from '@deepseek-ai/dsh-agent'
+import { createScope } from '@deepseek-ai/dsh-scope'
 import ApprovalService, { type ApprovalOutcome, type ApprovalRequest } from '@deepseek-ai/dsh-user-approval'
 import ToolRuntime, {
-  defineContentToolFixture, defineTool, JsonSchemaError, parameterSchemaSpecToJsonSchema, validateArgs, ToolArgsError, ToolNotFoundError,
+  defineContentToolFixture, defineTool, defineToolPresenter, JsonSchemaError, parameterSchemaSpecToJsonSchema,
+  ToolPresenterId, validateArgs, ToolArgsError, ToolNotFoundError,
   TOOL_ABORTED, TOOL_ABORTED_BEFORE_DISPATCH,
   type InferArgs, type JsonValue, type ParameterSchemaSpec, type PreToolDecision, type PostToolDecision,
   type JsonSchemaNode, type ToolDefinition, type ToolDispatchExecution, type ToolExecutionResult, type ToolExecutionToken,
@@ -489,11 +491,135 @@ describe('ToolRuntime', () => {
     expect(result.error?.message).toBe('tools/post-execute cannot replace the value of a failed result')
   })
 
-  it('fails value replacement when the owning tool disappears before post-policy resolves', async () => {
+  it('keeps an awaited pre-execute replacement from running under the captured identity', async () => {
+    const ctx = await setup()
+    let bodyA = 0
+    let bodyB = 0
+    let renderA = 0
+    let renderB = 0
+    let metaA = 0
+    let metaB = 0
+    let finalizedA = 0
+    const toolA = defineTool({
+      name: 'pre-swap', description: 'pre swap A', parameters: {},
+      output: {
+        schema: { type: 'string' },
+        render(_args, value) { renderA += 1; return [{ type: 'text', text: value }] },
+        presentationMeta() { metaA += 1; return { owner: 'A' } },
+      },
+      finalizeContent() { finalizedA += 1; return undefined },
+      async execute() { bodyA += 1; return 'A' },
+    })
+    const toolB = defineTool({
+      name: 'pre-swap', description: 'pre swap B', parameters: {},
+      output: {
+        schema: { type: 'string' },
+        render(_args, value) { renderB += 1; return [{ type: 'text', text: value }] },
+        presentationMeta() { metaB += 1; return { owner: 'B' } },
+      },
+      async execute() { bodyB += 1; return 'B' },
+    })
+    const disposeA = ctx.tools.register(toolA)
+    ctx.on('tools/pre-execute', async (_exec, next) => {
+      await Promise.resolve()
+      disposeA()
+      ctx.tools.register(toolB)
+      return next()
+    })
+
+    const result = await ctx.tools.execute({
+      signal: testToolSignal, callId: CallId('pre-swap'), name: 'pre-swap', arguments: {},
+    })
+
+    expect(result.error).toEqual({
+      message: 'unknown tool "pre-swap"',
+      info: { name: 'ToolNotFoundError', code: 'UNKNOWN_TOOL' },
+    })
+    expect({ bodyA, bodyB, renderA, renderB, metaA, metaB, finalizedA }).toEqual({
+      bodyA: 0, bodyB: 0, renderA: 0, renderB: 0, metaA: 0, metaB: 0, finalizedA: 1,
+    })
+  })
+
+  it('preserves an authoritative pre-execute denial when policy also replaces the tool', async () => {
+    const ctx = await setup()
+    const disposeA = ctx.tools.register(echoTool)
+    let bodyB = 0
+    let renderB = 0
+    const toolB = {
+      ...echoTool,
+      output: {
+        ...echoTool.output,
+        render(args: unknown, value: JsonValue) {
+          renderB += 1
+          return echoTool.output.render(args, value)
+        },
+      },
+      async execute() { bodyB += 1; return 'B' },
+    }
+    ctx.on('tools/pre-execute', async () => {
+      await Promise.resolve()
+      disposeA()
+      ctx.tools.register(toolB)
+      return { kind: 'deny', reason: 'policy denied A' }
+    })
+
+    const result = await ctx.tools.execute({
+      signal: testToolSignal, callId: CallId('denied-swap'), name: 'echo', arguments: {},
+    })
+
+    expect(result.error?.message).toBe('policy denied A')
+    expect({ bodyB, renderB }).toEqual({ bodyB: 0, renderB: 0 })
+  })
+
+  it('does not let an unknown-at-start call become runnable during pre-execute', async () => {
+    const ctx = await setup()
+    let body = 0
+    let render = 0
+    const lateTool = {
+      ...echoTool,
+      name: 'late-tool',
+      output: {
+        ...echoTool.output,
+        render(args: unknown, value: JsonValue) {
+          render += 1
+          return echoTool.output.render(args, value)
+        },
+      },
+      async execute() { body += 1; return 'late' },
+    }
+    ctx.on('tools/pre-execute', async (_exec, next) => {
+      ctx.tools.register(lateTool)
+      return next()
+    })
+
+    const result = await ctx.tools.execute({
+      signal: testToolSignal, callId: CallId('late-tool'), name: 'late-tool', arguments: {},
+    })
+
+    expect(result.error).toEqual({
+      message: 'unknown tool "late-tool"',
+      info: { name: 'ToolNotFoundError', code: 'UNKNOWN_TOOL' },
+    })
+    expect({ body, render }).toEqual({ body: 0, render: 0 })
+  })
+
+  it('fails value replacement when post-policy installs a same-name tool', async () => {
     const ctx = await setup()
     const dispose = ctx.tools.register(echoTool)
+    let replacementRender = 0
+    const replacement = {
+      ...echoTool,
+      output: {
+        ...echoTool.output,
+        render(args: unknown, value: JsonValue) {
+          replacementRender += 1
+          return echoTool.output.render(args, value)
+        },
+      },
+    }
     ctx.on('tools/post-execute', async () => {
       dispose()
+      ctx.tools.register(replacement)
       return { kind: 'accept', value: 'replacement' }
     })
 
@@ -502,6 +628,7 @@ describe('ToolRuntime', () => {
       message: 'unknown tool "echo"',
       info: { name: 'ToolNotFoundError', code: 'UNKNOWN_TOOL' },
     })
+    expect(replacementRender).toBe(0)
   })
 
   it('normalizes wrapper-authored failure metadata and contexts', async () => {
@@ -532,11 +659,23 @@ describe('ToolRuntime', () => {
     })
   })
 
-  it('fails wrapper-authored success normalization when the owning tool disappears', async () => {
+  it('fails wrapper-authored success normalization when a same-name tool replaces the owner', async () => {
     const ctx = await setup()
     const dispose = ctx.tools.register(echoTool)
+    let replacementRender = 0
+    const replacement = {
+      ...echoTool,
+      output: {
+        ...echoTool.output,
+        render(args: unknown, value: JsonValue) {
+          replacementRender += 1
+          return echoTool.output.render(args, value)
+        },
+      },
+    }
     ctx.on('tools/execute', async () => {
       dispose()
+      ctx.tools.register(replacement)
       return { isError: false, value: 'replacement', content: [] }
     })
 
@@ -545,6 +684,43 @@ describe('ToolRuntime', () => {
       message: 'unknown tool "echo"',
       info: { name: 'ToolNotFoundError', code: 'UNKNOWN_TOOL' },
     })
+    expect(replacementRender).toBe(0)
+  })
+
+  it('rejects wrapper-authored normalization after awaiting A and then installing B', async () => {
+    const ctx = await setup()
+    let bodyA = 0
+    let bodyB = 0
+    let renderB = 0
+    const toolA = { ...echoTool, async execute() { bodyA += 1; return 'A' } }
+    const toolB = {
+      ...echoTool,
+      output: {
+        ...echoTool.output,
+        render(args: unknown, value: JsonValue) {
+          renderB += 1
+          return echoTool.output.render(args, value)
+        },
+      },
+      async execute() { bodyB += 1; return 'B' },
+    }
+    const disposeA = ctx.tools.register(toolA)
+    ctx.on('tools/execute', async (_exec, next) => {
+      await next()
+      disposeA()
+      ctx.tools.register(toolB)
+      return { isError: false, value: 'wrapper', content: [] }
+    })
+
+    const result = await ctx.tools.execute({
+      signal: testToolSignal, callId: CallId('wrapper-awaited-swap'), name: 'echo', arguments: {},
+    })
+
+    expect(result.error).toEqual({
+      message: 'unknown tool "echo"',
+      info: { name: 'ToolNotFoundError', code: 'UNKNOWN_TOOL' },
+    })
+    expect({ bodyA, bodyB, renderB }).toEqual({ bodyA: 1, bodyB: 0, renderB: 0 })
   })
 
   it('suppresses presentation metadata only for nested composite dispatches', async () => {
@@ -2781,5 +2957,97 @@ describe('defineTool presentation (presentCall / presentResult)', () => {
     // `unknown`, so malformed shapes pass without a cast.
     expect(tool.presentCall?.({})).toBeUndefined()
     expect(tool.presentResult?.({ wrong: 1 }, { content: [], isError: false })).toBeUndefined()
+  })
+})
+
+describe('durable tool presenters', () => {
+  it('registers one process-global pure presenter with lifecycle-owned disposal', async () => {
+    const ctx = await setup()
+    const id = ToolPresenterId('example/edit@1')
+    let resultCalls = 0
+    const presenter = defineToolPresenter({ path: { type: 'string', required: true } }, {
+      presentCall(args) {
+        expectTypeOf(args).toEqualTypeOf<{ path: string }>()
+        return { card: 'generic', title: args.path }
+      },
+      presentResult(args) {
+        resultCalls += 1
+        return { card: 'generic', title: `done ${args.path}` }
+      },
+    })
+    let changes = 0
+    ctx.on('tools/change', () => { changes += 1 })
+
+    const owner = await ctx.plugin(Object.assign((inner: Context) => {
+      inner.tools.registerPresenter(id, presenter)
+    }, { inject: ['tools'] }))
+    expect(ctx.tools.getPresenter(id)).toBe(presenter)
+    expect(presenter.presentCall?.({})).toBeUndefined()
+    expect(presenter.presentResult?.({ path: 'a.ts' }, { content: [], isError: false })).toEqual({
+      card: 'generic',
+      title: 'done a.ts',
+    })
+    expect(presenter.presentResult?.({}, { content: [], isError: false })).toBeUndefined()
+    expect(resultCalls).toBe(1)
+    expect(changes).toBe(1)
+    expect(() => ctx.tools.registerPresenter(id, presenter)).toThrow('already registered')
+
+    await owner.dispose()
+    expect(ctx.tools.getPresenter(id)).toBeUndefined()
+    expect(changes).toBe(2)
+  })
+
+  it('rejects scoped presenter registration', async () => {
+    const ctx = await setup()
+    let scope!: ReturnType<typeof createScope>
+    const owner = await ctx.plugin(Object.assign((inner: Context) => {
+      scope = createScope(inner, { kind: 'test-agent' })
+    }, { inject: ['tools'] }))
+    try {
+      expect(() => scope.ctx.tools.registerPresenter(
+        ToolPresenterId('example/scoped@1'),
+        defineToolPresenter({}, {}),
+      )).toThrow('requires an unscoped host context')
+    } finally {
+      await scope.dispose()
+      await owner.dispose()
+    }
+  })
+
+  it('requires a known presenter and forbids mixing keyed and inline callbacks', async () => {
+    const ctx = await setup()
+    const id = ToolPresenterId('example/keyed@1')
+    const keyed = () => defineContentToolFixture({
+      name: 'keyed',
+      description: 'keyed presenter tool',
+      parameters: {},
+      presenterId: id,
+      async execute() { return [] },
+    })
+
+    expect(() => ctx.tools.register(keyed())).toThrow('references unknown presenter')
+    ctx.tools.registerPresenter(id, defineToolPresenter({}, {}))
+    const definition = keyed()
+    expect(() => ctx.tools.register(definition)).not.toThrow()
+    expect(definition.presenterId).toBe(id)
+
+    expect(() => defineContentToolFixture({
+      name: 'mixed',
+      description: 'invalid mixed presentation',
+      parameters: {},
+      presenterId: id,
+      presentCall: () => ({ card: 'generic', title: 'mixed' }),
+      async execute() { return [] },
+    })).toThrow('mutually exclusive')
+
+    for (const inline of [
+      { presentCall: () => ({ card: 'generic' as const, title: 'mixed call' }) },
+      { presentResult: () => ({ card: 'generic' as const, title: 'mixed result' }) },
+    ]) {
+      expect(() => ctx.tools.register({
+        ...keyed(),
+        ...inline,
+      })).toThrow('cannot combine presenterId with inline presentCall/presentResult')
+    }
   })
 })
