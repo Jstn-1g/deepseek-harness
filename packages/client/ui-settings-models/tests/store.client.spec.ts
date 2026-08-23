@@ -43,7 +43,7 @@ const NAMESPACES = [
 
 function api(overrides: {
   providers?: () => Promise<RpcResponse<{ providers: typeof DIRECTORY }>>
-  describeSettings?: () => Promise<RpcResponse<{ writable: boolean; namespaces: typeof NAMESPACES }>>
+  describeSettings?: () => Promise<RpcResponse<{ writable: boolean; hasDocument: boolean; namespaces: typeof NAMESPACES }>>
   describeCredentials?: (refs: string[]) => Promise<RpcResponse<{ credentials: Record<string, unknown> }>>
 } = {}) {
   const seenRefs: string[][] = []
@@ -80,6 +80,8 @@ describe('ModelsSettingsStore', () => {
     const state = store.store.getSnapshot()
     expect(state.status).toBe('ready')
     expect(state.writable).toBe(true)
+    expect(state.settingsDocumentAvailable).toBe(false)
+    expect(state.unavailableSettingsNamespaces).toEqual([])
     expect(state.credentialError).toBeNull()
     expect(seenRefs).toEqual([['DEEPSEEK_API_KEY', 'OPENAI_API_KEY']])
     const byProvider = new Map(state.rows.map(row => [row.entry.provider, row]))
@@ -169,6 +171,23 @@ describe('ModelsSettingsStore', () => {
 })
 
 describe('edge joins', () => {
+  it('deduplicates directory namespaces with no descriptor and retains document recovery metadata', async () => {
+    const { face, mirror } = api({
+      describeSettings: () => Promise.resolve(ok({
+        writable: true,
+        hasDocument: true,
+        namespaces: NAMESPACES.filter(namespace => namespace.ns !== 'llm-pi-ai'),
+      })),
+    })
+    const store = new ModelsSettingsStore(face, settingsSchema, mirror)
+    await store.load()
+    expect(store.store.getSnapshot()).toMatchObject({
+      status: 'ready',
+      settingsDocumentAvailable: true,
+      unavailableSettingsNamespaces: ['llm-pi-ai'],
+    })
+  })
+
   it('treats a non-object profile as having no credential reference', async () => {
     const { face, mirror } = api({
       describeSettings: () => Promise.resolve(ok({

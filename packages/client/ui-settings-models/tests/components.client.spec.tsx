@@ -236,6 +236,40 @@ describe('ModelsSection', () => {
     expect(document.body.textContent).toBe('')
   })
 
+  it('explains how to repair an unavailable file-backed namespace and excludes its inert add targets', async () => {
+    const scripted = scriptedFace()
+    scripted.face.settings.describe.mockImplementation(() => Promise.resolve(ok({
+      writable: true,
+      hasDocument: true,
+      namespaces: wireNamespaces().filter(namespace => namespace.ns !== 'llm-pi-ai'),
+    })))
+    await mountFace(scripted)
+
+    expect(screen.getByRole('alert').textContent).toBe(
+      en.settingsUnavailableDocument.replace('{namespaces}', 'llm-pi-ai'),
+    )
+    const add = screen.getByText<HTMLButtonElement>(en.add)
+    expect(add.disabled).toBe(false)
+    expect(screen.getByText<HTMLButtonElement>(en.customAdd).disabled).toBe(true)
+    fireEvent.click(add)
+    expect(within(screen.getByLabelText(en.provider)).getAllByRole('option').map(option => option.textContent))
+      .toEqual(['plain'])
+  })
+
+  it('directs an unavailable provider namespace to its settings source without a Host document', async () => {
+    const scripted = scriptedFace()
+    scripted.face.settings.describe.mockImplementation(() => Promise.resolve(ok({
+      writable: true,
+      hasDocument: false,
+      namespaces: wireNamespaces().filter(namespace => namespace.ns !== 'llm-pi-ai'),
+    })))
+    await mountFace(scripted)
+
+    expect(screen.getByRole('alert').textContent).toBe(
+      en.settingsUnavailableSource.replace('{namespaces}', 'llm-pi-ai'),
+    )
+  })
+
   it('renders the unkeyed whole-section provider as an open setup card in the first-run posture', async () => {
     await mountFirstRun()
     // Nothing is reachable yet, and DeepSeek has no configured credential and

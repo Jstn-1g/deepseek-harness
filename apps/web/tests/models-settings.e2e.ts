@@ -12,8 +12,9 @@
 // minimax-cn so a developer's real ANTHROPIC/OPENAI environment keys can
 // never shadow the derived reference. The deletion dialog distinguishes a
 // reference-free profile from a page-managed key before the credential and
-// settings unsets reach the wire.
-import { readFile } from 'node:fs/promises'
+// settings unsets reach the wire. A final cold Host pins the recovery warning
+// and document action when an invalid stored pi-ai namespace cannot register.
+import { readFile, writeFile } from 'node:fs/promises'
 import { fileURLToPath } from 'node:url'
 import { join } from 'node:path'
 import type { Browser, Page } from 'playwright'
@@ -33,6 +34,7 @@ const DECLARED_EDIT_EXPECTED = join(SNAPSHOT_DIR, 'declared-edit.expected.md')
 const MODEL_PICKER_EXPECTED = join(SNAPSHOT_DIR, 'model-picker.expected.md')
 const NATIVE_DELETE_EXPECTED = join(SNAPSHOT_DIR, 'native-delete.expected.md')
 const DELETE_EXPECTED = join(SNAPSHOT_DIR, 'delete.expected.md')
+const RECOVERY_EXPECTED = join(SNAPSHOT_DIR, 'recovery.expected.md')
 const MODE = webSnapshotMode()
 
 describe('web e2e: Models settings page configures a dormant provider', () => {
@@ -314,11 +316,55 @@ describe('web e2e: Models settings page configures a dormant provider', () => {
     expect(tripwire.pageErrors).toEqual([])
   }, 60_000)
 
+  it('keeps a document recovery path when invalid stored provider settings fail cold', async () => {
+    // A live write would retain the registered last-good namespace. Seed the
+    // provider-owned document first, then cold-boot a second Host against the
+    // same isolated home to reproduce Discussion #4244 without touching a
+    // developer's settings.
+    await writeFile(join(scaffold.harnessHome, 'settings.yaml'), [
+      'llm-pi-ai:',
+      '  providers:',
+      '    openai: {}',
+      '    opencode-go:',
+      '      apiKeyEnv: OPENCODE_GO_API_KEY',
+      '      models:',
+      '        - id: new-model',
+      '          name: New Model',
+      '',
+    ].join('\n'))
+    const recovery = await launchWebScaffold({ harnessHome: scaffold.harnessHome })
+    const recoveryPage = await browser.newPage({ viewport: { width: 1680, height: 1000 }, locale: ZH_BROWSER_LOCALE })
+    const recoveryTripwire = watchConsole(recoveryPage)
+    try {
+      await recoveryPage.goto(recovery.baseUrl, { waitUntil: 'load' })
+      await recoveryPage.waitForSelector('[class*="frame"]', { timeout: 30_000 })
+      await recoveryPage.getByRole('button', { name: '设置', exact: true }).click()
+      const dialog = recoveryPage.getByRole('dialog', { name: '设置' })
+      await dialog.getByRole('button', { name: '模型' }).click()
+      await dialog.getByRole('alert').filter({ hasText: 'llm-pi-ai' }).waitFor({ timeout: 10_000 })
+      await dialog.getByRole('button', { name: '打开配置文件', exact: true }).waitFor({ timeout: 10_000 })
+      await expect.poll(
+        async () => dialog.getByRole('button', { name: '添加提供方', exact: true }).isDisabled(),
+        { timeout: 10_000 },
+      ).toBe(true)
+      await expect.poll(
+        async () => dialog.getByRole('button', { name: '添加自定义提供方', exact: true }).isDisabled(),
+        { timeout: 10_000 },
+      ).toBe(true)
+      const snapshot = await captureStableAria(recoveryPage, '[role="dialog"]', recovery.workspaceCwd)
+      await compareOrRefreshGolden(RECOVERY_EXPECTED, snapshot, MODE)
+      expect(recoveryTripwire.pageErrors).toEqual([])
+    } finally {
+      await recoveryPage.close()
+      await recovery.close()
+    }
+  }, 120_000)
+
   it.skipIf(MODE === 'record')('keeps the fixture inventory closed', async () => {
     await assertFixtureInventory(SNAPSHOT_DIR, [
       'configured.expected.md', 'declared-edit.expected.md', 'declared.expected.md',
       'delete.expected.md', 'empty.expected.md', 'model-picker.expected.md',
-      'native-delete.expected.md',
+      'native-delete.expected.md', 'recovery.expected.md',
     ])
   })
 })

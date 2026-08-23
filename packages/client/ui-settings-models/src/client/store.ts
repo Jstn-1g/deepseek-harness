@@ -3,7 +3,9 @@
  * directory (`llm.providers`), the settings namespaces (shared settings mirror),
  * and the referenced credentials (`credentials.describe`). The host stays the
  * single fact source — every mutation writes through the wire and the page
- * re-renders from the next describe, pushed or refetched.
+ * re-renders from the next describe, pushed or refetched. Directory namespaces
+ * absent from that describe stay visible as unavailable recovery diagnostics,
+ * never as writable provider targets.
  */
 
 import type {
@@ -43,10 +45,14 @@ export interface ModelsSettingsState {
   credentialError: string | null
   /** Whether the settings provider accepts writes. */
   writable: boolean
+  /** Whether the Host exposes its settings document through the global open action. */
+  settingsDocumentAvailable: boolean
   /** Every configurable provider joined with its configured/credential state. */
   rows: readonly ProviderRow[]
   /** Namespace views by ns, for the editor's schema/layers/secrets. */
   namespaces: ReadonlyMap<string, SettingsNamespaceView>
+  /** Nonempty directory settings namespaces with no registered descriptor. */
+  unavailableSettingsNamespaces: readonly string[]
 }
 
 /**
@@ -108,7 +114,8 @@ function apiKeyEnvOf(
 export class ModelsSettingsStore {
   /** The snapshot the section renders from (uSES-safe store). */
   readonly store: SnapshotStore<ModelsSettingsState> = createSnapshotStore<ModelsSettingsState>({
-    status: 'idle', error: null, credentialError: null, writable: false, rows: [], namespaces: new Map(),
+    status: 'idle', error: null, credentialError: null, writable: false,
+    settingsDocumentAvailable: false, rows: [], namespaces: new Map(), unavailableSettingsNamespaces: [],
   })
 
   /** Latest load wins; an older response never overwrites a newer one. */
@@ -137,6 +144,7 @@ export class ModelsSettingsStore {
     this.store.update((s) => { s.status = 'loading'; s.error = null })
     let providers: ConfigurableProviderView[]
     let writable: boolean
+    let settingsDocumentAvailable: boolean
     let views: readonly SettingsNamespaceView[]
     try {
       const [providersResponse] = await Promise.all([
@@ -150,6 +158,7 @@ export class ModelsSettingsStore {
       }
       providers = providersResponse.result.value.providers
       writable = mirrored.view.writable
+      settingsDocumentAvailable = mirrored.view.hasDocument
       views = mirrored.view.namespaces
     } catch (error) {
       if (generation !== this.generation) return
@@ -160,6 +169,9 @@ export class ModelsSettingsStore {
       return
     }
     const namespaces = new Map(views.map(view => [view.ns, view]))
+    const unavailableSettingsNamespaces = [...new Set(providers.flatMap(entry => (
+      entry.settingsNs !== '' && !namespaces.has(entry.settingsNs) ? [entry.settingsNs] : []
+    )))]
     const rows: ProviderRow[] = providers.map((entry) => {
       const namespace = namespaces.get(entry.settingsNs)
       const configured = namespace !== undefined
@@ -197,6 +209,7 @@ export class ModelsSettingsStore {
       s.error = null
       s.credentialError = credentialError
       s.writable = writable
+      s.settingsDocumentAvailable = settingsDocumentAvailable
       s.rows = rows.map(row => ({
         ...row,
         ...row.apiKeyEnv !== undefined && credentials[row.apiKeyEnv] !== undefined
@@ -204,6 +217,7 @@ export class ModelsSettingsStore {
           : {},
       }))
       s.namespaces = namespaces
+      s.unavailableSettingsNamespaces = unavailableSettingsNamespaces
     })
   }
 }

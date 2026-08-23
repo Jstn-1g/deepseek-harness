@@ -47,8 +47,10 @@ function state(overrides: Partial<ModelsSettingsState> = {}): ModelsSettingsStat
     error: null,
     credentialError: null,
     writable: true,
+    settingsDocumentAvailable: false,
     rows: [row()],
     namespaces: new Map(),
+    unavailableSettingsNamespaces: [],
     ...overrides,
   }
 }

@@ -9,7 +9,9 @@
  * dormant-provider select. Each card kind owns its own open state, so closing
  * one never discards a draft in another. Every mutation writes through the
  * wire, while a provider removal first requires confirmation; the page
- * re-renders from pushed invalidations or the post-apply reload.
+ * re-renders from pushed invalidations or the post-apply reload. A directory
+ * namespace absent from settings is diagnosed with its document/source repair
+ * path and excluded from Add targets rather than being partially activated.
  */
 
 import { useState } from 'react'
@@ -273,19 +275,27 @@ function Loaded({ injected }: { injected: ModelsSectionFace }): ReactNode {
   // step: whether the user already has a provider to talk to.
   const anyUsable = state.rows.some(providerUsable)
   const configured = state.rows.filter(row => row.configured)
-  const addable = state.rows.filter(row => !row.configured && row.entry.settingsNs !== '')
+  const addable = state.rows.filter(row =>
+    !row.configured && row.entry.settingsNs !== '' && state.namespaces.has(row.entry.settingsNs))
   const addTarget = adding ? editing : undefined
   const addNamespace = addTarget === undefined ? undefined : state.namespaces.get(addTarget.settingsNs)
   // Hand-declared routes live in the pi-ai namespace, which is also the only
   // one whose schema names the protocols one may speak; without it mounted
   // there is nothing to declare and the entry point stays disabled.
   const protocols = protocolChoices(state.namespaces.get('llm-pi-ai'), schema)
+  const unavailableSettings = state.unavailableSettingsNamespaces.length === 0
+    ? undefined
+    : t(state.settingsDocumentAvailable ? 'settingsUnavailableDocument' : 'settingsUnavailableSource')
+      .replace('{namespaces}', state.unavailableSettingsNamespaces.join(', '))
 
   return (
     <div className={styles['section']}>
       <h2 className={styles['title']}>{t('title')}</h2>
       <p className={styles['intro']}>{t('intro')}</p>
       {!state.writable && state.status === 'ready' ? <p className={styles['notice']}>{t('readOnly')}</p> : null}
+      {unavailableSettings === undefined
+        ? null
+        : <p className={styles['notice']} role="alert">{unavailableSettings}</p>}
       {savedIdentity === undefined
         ? null
         : (

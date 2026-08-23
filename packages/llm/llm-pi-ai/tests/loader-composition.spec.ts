@@ -45,10 +45,12 @@ afterEach(async () => {
 })
 
 /** Boot the dormant composition: a bare `llm-pi-ai` row with no config at all. */
-async function loadComposition(): Promise<{ ctx: Context; settingsPath: string }> {
+async function loadComposition(
+  initialSettings = '# personal settings\n',
+): Promise<{ ctx: Context; settingsPath: string }> {
   root = await mkdtemp(join(tmpdir(), 'dsh-pi-composition-'))
   const settingsPath = join(root, 'settings.yaml')
-  await writeFile(settingsPath, '# personal settings\n')
+  await writeFile(settingsPath, initialSettings)
   await writeFile(join(root, '.credentials.yaml'), 'version: 1\nrefs:\n  PI_COMPOSITION_KEY: key-from-store\n', { mode: 0o600 })
 
   const configPath = join(root, 'cordis.yml')
@@ -97,6 +99,61 @@ async function loadComposition(): Promise<{ ctx: Context; settingsPath: string }
 }
 
 describe('llm-pi-ai real dormant composition', () => {
+  it('cold-boots valid catalog routes and registers their settings namespace', async () => {
+    const { ctx } = await loadComposition([
+      'llm-pi-ai:',
+      '  providers:',
+      '    openai: {}',
+      '    opencode-go:',
+      '      apiKeyEnv: OPENCODE_GO_API_KEY',
+      '',
+    ].join('\n'))
+
+    expect({
+      liveRoutes: ctx.llm.listProviders().map(provider => provider.id),
+      directoryEntryPresent: ctx.llm.listConfigurableProviders()
+        .some(provider => provider.provider === 'opencode-go' && provider.settingsNs === 'llm-pi-ai'),
+      settingsRegistered: ctx.settings.describe().some(descriptor => descriptor.ns === 'llm-pi-ai'),
+    }).toEqual({
+      liveRoutes: ['openai', 'opencode-go'],
+      directoryEntryPresent: true,
+      settingsRegistered: true,
+    })
+  })
+
+  it('Discussion #4244: keeps document repair available when an unserviceable stored model fails at rest', async () => {
+    const { ctx, settingsPath } = await loadComposition([
+      'llm-pi-ai:',
+      '  providers:',
+      '    openai: {}',
+      '    opencode-go:',
+      '      apiKeyEnv: OPENCODE_GO_API_KEY',
+      '      models:',
+      '        - id: new-model',
+      '          name: New Model',
+      '',
+    ].join('\n'))
+
+    // Cold-start validation has no last-good value, so the whole namespace
+    // stays inactive. The Host derives `hasDocument` from `documentPath` and
+    // its pathless open action from `prepareDocument`; both remain independent
+    // of namespace registration for the global Settings-header repair action.
+    expect({
+      liveRoutes: ctx.llm.listProviders().map(provider => provider.id),
+      directoryEntryPresent: ctx.llm.listConfigurableProviders()
+        .some(provider => provider.provider === 'opencode-go' && provider.settingsNs === 'llm-pi-ai'),
+      settingsRegistered: ctx.settings.describe().some(descriptor => descriptor.ns === 'llm-pi-ai'),
+      settingsDocumentPath: ctx.settings.documentPath,
+      preparedSettingsDocumentPath: await ctx.settings.prepareDocument(),
+    }).toEqual({
+      liveRoutes: [],
+      directoryEntryPresent: true,
+      settingsRegistered: false,
+      settingsDocumentPath: settingsPath,
+      preparedSettingsDocumentPath: settingsPath,
+    })
+  })
+
   it('boots with zero routes and registers one the moment settings supply a profile', async () => {
     vi.stubEnv('PI_COMPOSITION_KEY', '')
     const server = await mockServer([{ events: textEvents }])
