@@ -1,0 +1,6 @@
+# Bilingual-pair consistency record (docs/i18n/README.md): the git blob hash of each
+# side as of the last confirmed-consistent state. Both languages carry equal authority;
+# after editing either side, bring the other along and re-record with:
+#   pnpm run verify-translation-pairing --write .agents/notes/implemented/bug-fix/2026-08-23-shared-hmr-lifecycle-quiescence.md
+2026-08-23-shared-hmr-lifecycle-quiescence.md: af815afa0c5ef36fd8d8dcba25c0a0debb2e4818
+2026-08-23-shared-hmr-lifecycle-quiescence.zh.md: ada7324a9dc8f8b031a44d93bf7e91c8d1e7e179

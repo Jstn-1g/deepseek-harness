@@ -1,4 +1,4 @@
-import { Context, Service, type Plugin } from '@deepseek-ai/cordis'
+import { Context, Service, type Fiber, type Plugin } from '@deepseek-ai/cordis'
 import type { Dict } from '@deepseek-ai/cosmokit'
 import { ModuleLoader, type ModuleJob, type ResolveResult } from '@deepseek-ai/cordis-plugin-loader'
 import type { Include } from '@deepseek-ai/cordis-plugin-include'
@@ -61,6 +61,13 @@ interface ConfigRegistration {
   watcher: FSWatcher
 }
 
+interface ModuleReloadState {
+  dirty: boolean
+  files: Set<string>
+  running?: Promise<void>
+  stopped: boolean
+}
+
 async function findWatchRoot(filename: string): Promise<{ filename: string; root: string; depth: number }> {
   let root = dirname(filename)
   let depth = 0
@@ -100,20 +107,13 @@ class Hmr extends Service {
    */
   private externals!: Set<string>
 
-  /**
-   * Files that should be reloaded (accepted changes).
-   * Includes all stashed files and their dependents.
-   */
-  private accepted!: Set<string>
-
-  /**
-   * Files that should NOT be reloaded.
-   * Includes externals and files whose dependents are all declined.
-   */
-  private declined!: Set<string>
-
   /** Stashed file changes waiting to be processed */
   private stashed = new Set<string>()
+  private readonly moduleReload: ModuleReloadState = {
+    dirty: false,
+    files: new Set(),
+    stopped: false,
+  }
 
   constructor(ctx: Context, public config: Hmr.Config) {
     super(ctx, 'hmr')
@@ -197,7 +197,11 @@ class Hmr extends Service {
   }
 
   async* [Service.init]() {
+    let requestModuleReload: ((() => void) & { dispose(): void }) | undefined
     yield async () => {
+      this.moduleReload.stopped = true
+      requestModuleReload?.dispose()
+      this.stashed.clear()
       await this.watcher?.close()
       await Promise.allSettled([...this.configs.values()].map(registration => registration.watcher.close()))
       this.configs.clear()
@@ -239,7 +243,7 @@ class Hmr extends Service {
       ignoreInitial: true,
     })
 
-    const partialReload = this.ctx.debounce(() => this.partialReload(), this.config.debounce)
+    requestModuleReload = this.ctx.debounce(() => this.queueModuleReload(), this.config.debounce)
 
     const onChange = (kind: 'add' | 'change' | 'unlink', path: string) => {
       this.ctx.logger.debug('%s detected at %C', kind, path)
@@ -262,9 +266,10 @@ class Hmr extends Service {
       // Partial reload: the file is in the ESM loadCache
       // In Node 24, both CJS and ESM modules imported via import() end up
       // in loadCache, so this check covers all module formats.
-      if (loader.internal!.loadCache.has(url)) {
+      if (loader.internal!.loadCache.has(url) || this.moduleReload.files.has(url)) {
         this.stashed.add(url)
-        return partialReload()
+        requestModuleReload?.()
+        return
       }
 
       this.ctx.emit('hmr/change', url)
@@ -323,6 +328,42 @@ class Hmr extends Service {
     this.refreshTasks.add(task)
   }
 
+  private reportModuleReloadError(reason: unknown) {
+    try {
+      handleError(this.ctx, reason)
+    } catch {
+      // The reporter itself failed. Keep the watcher task contained so an
+      // asynchronous debounce callback cannot escape as an unhandled rejection.
+    }
+  }
+
+  private queueModuleReload() {
+    const state = this.moduleReload
+    if (state.stopped) return
+    state.dirty = true
+    if (state.running) return
+    const task = (async () => {
+      do {
+        state.dirty = false
+        const stashed = this.stashed
+        this.stashed = new Set()
+        state.files = new Set(stashed)
+        try {
+          await this.partialReload(stashed)
+        } catch (reason) {
+          this.reportModuleReloadError(reason)
+        } finally {
+          state.files.clear()
+        }
+      } while (state.dirty && !state.stopped)
+    })().catch(reason => this.reportModuleReloadError(reason)).finally(() => {
+      state.running = undefined
+      this.refreshTasks.delete(task)
+    })
+    state.running = task
+    this.refreshTasks.add(task)
+  }
+
   // hide stack trace from HMR
   getOuterStack = (): string[] => [
     // '    at HMR.partialReload (<anonymous>)',
@@ -342,18 +383,18 @@ class Hmr extends Service {
    * dependents are accepted. A file is declined if all its dependents are
    * declined or if it's an external.
    */
-  private async analyzeChanges() {
+  private async analyzeChanges(stashed: ReadonlySet<string>) {
     const pending: string[] = []
 
-    this.accepted = new Set(this.stashed)
-    this.declined = new Set(this.externals)
+    const accepted = new Set(stashed)
+    const declined = new Set(this.externals)
 
     const isExcluded = (url: string) => url.startsWith('node:') || url.includes('/node_modules/')
 
-    await Promise.all([...this.stashed].map(async (url) => {
+    await Promise.all([...stashed].map(async (url) => {
       const children = await this.getLinked(url)
       for (const child of children) {
-        if (this.accepted.has(child) || this.declined.has(child) || isExcluded(child)) continue
+        if (accepted.has(child) || declined.has(child) || isExcluded(child)) continue
         pending.push(child)
       }
     }))
@@ -365,8 +406,8 @@ class Hmr extends Service {
         const children = await this.getLinked(url)
         let isDeclined = true, isAccepted = false
         for (const child of children) {
-          if (this.declined.has(child) || isExcluded(child)) continue
-          if (this.accepted.has(child)) {
+          if (declined.has(child) || isExcluded(child)) continue
+          if (accepted.has(child)) {
             isAccepted = true
             break
           } else {
@@ -381,9 +422,9 @@ class Hmr extends Service {
           hasUpdate = true
           pending.splice(index, 1)
           if (isAccepted) {
-            this.accepted.add(url)
+            accepted.add(url)
           } else {
-            this.declined.add(url)
+            declined.add(url)
           }
         } else {
           index++
@@ -393,12 +434,14 @@ class Hmr extends Service {
     }
 
     for (const url of pending) {
-      this.declined.add(url)
+      declined.add(url)
     }
+    return { accepted, declined }
   }
 
-  private async partialReload() {
-    await this.analyzeChanges()
+  private async partialReload(stashed: ReadonlySet<string>) {
+    const { accepted, declined } = await this.analyzeChanges(stashed)
+    for (const url of accepted) this.moduleReload.files.add(url)
 
     const pending = new Map<ModuleJob, Plugin>()
     const reloads = new Map<Plugin, Reload>()
@@ -415,12 +458,12 @@ class Hmr extends Service {
       for (const name of nameMap[baseUrl]) {
         try {
           const { url } = await this._resolve(name, baseUrl, {})
-          if (this.declined.has(url)) continue
+          if (declined.has(url)) continue
           const job = this.internal.loadCache.get(url)
           const plugin = this.ctx.loader.unwrapExports(job?.module?.getNamespace())
           if (!job || !plugin) continue
           pending.set(job, plugin)
-          this.declined.add(url)
+          declined.add(url)
         } catch (err) {
           this.ctx.logger.warn(err)
         }
@@ -429,18 +472,23 @@ class Hmr extends Service {
 
     // Check each pending plugin's dependency tree for accepted files
     for (const [job, plugin] of pending) {
-      this.declined.delete(job.url)
-      const dependencies = [...await loadDependencies(job, this.declined)]
-      this.declined.add(job.url)
+      declined.delete(job.url)
+      const dependencies = [...await loadDependencies(job, declined)]
+      declined.add(job.url)
 
-      if (!dependencies.some(dep => this.accepted.has(dep))) continue
-      dependencies.forEach(dep => this.accepted.add(dep))
+      if (!dependencies.some(dep => accepted.has(dep))) continue
+      dependencies.forEach(dep => accepted.add(dep))
 
       reloads.set(plugin, {
         filename: job.url,
         runtime: this.ctx.registry.get(plugin),
       })
     }
+
+    // A watcher event can arrive while the corresponding cache slots are
+    // temporarily absent. Keep every file owned by this transaction
+    // classifiable until it settles so that later edits join the next batch.
+    for (const url of accepted) this.moduleReload.files.add(url)
 
     /**
      * Clear module caches for all accepted files before re-importing.
@@ -461,7 +509,7 @@ class Hmr extends Service {
     const esmBackup: Dict = Object.create(null)
     const cjsBackup: Dict = Object.create(null)
     const require = createRequire(import.meta.url)
-    for (const filename of this.accepted) {
+    for (const filename of accepted) {
       // Backup and clear ESM loadCache
       const job = Map.prototype.get.call(this.internal.loadCache, filename)
       esmBackup[filename] = job
@@ -499,53 +547,143 @@ class Hmr extends Service {
       return rollback()
     }
 
-    const reload = (plugin: any, runtime: Plugin.Runtime) => {
-      if (!runtime) return
+    const reload = (plugin: Plugin, runtime: Plugin.Runtime) => {
+      const fibers: Fiber[] = []
       for (const oldFiber of runtime.fibers) {
         const fiber = oldFiber.parent.registry.plugin(plugin, oldFiber._config, this.getOuterStack)
         fiber.entry = oldFiber.entry
         if (fiber.entry) fiber.entry.fiber = fiber
+        fibers.push(fiber)
       }
+      return fibers
     }
 
+    const awaitDisposal = async (fibers: readonly Fiber[]) => {
+      await Promise.all(fibers.map(async (fiber) => {
+        // registry.delete() owns the first disposer call. Public disposer
+        // calls are single-shot, so join the fiber's lifecycle work directly
+        // without rethrowing a startup error from the generation being retired.
+        while (fiber.inertia) await fiber.inertia
+      }))
+    }
+
+    const awaitActivation = async (fibers: readonly Fiber[]) => {
+      const results = await Promise.allSettled(fibers.map(fiber => fiber.await()))
+      const failures = results.flatMap(result => result.status === 'rejected' ? [result.reason] : [])
+      if (failures.length === 1) throw failures[0]
+      if (failures.length > 1) throw new AggregateError(failures, 'HMR replacement fibers failed')
+    }
+
+    const records = [...reloads].flatMap(([plugin, { filename, runtime }]) => runtime
+      ? [{ plugin, filename, runtime, path: relative(this.baseDir, fileURLToPath(filename)) }]
+      : [])
+    const retired: typeof records = []
+    const attemptedFibers: Fiber[] = []
+    const activatedReloads = new Map<Plugin, Reload>()
+    let oldBatchQuiescent = false
     try {
-      for (const [plugin, { filename, runtime }] of reloads) {
-        if (!runtime) continue
-        const path = relative(this.baseDir, fileURLToPath(filename))
-
+      const oldFibers: Fiber[] = []
+      let disposalFailure: unknown
+      for (const record of records) {
+        const fibers = [...record.runtime.fibers]
         try {
-          this.ctx.registry.delete(plugin)
+          if (this.ctx.registry.get(record.plugin) !== record.runtime) {
+            throw new Error('HMR plugin runtime changed before disposal')
+          }
+          const runtime = this.ctx.registry.delete(record.plugin)
+          if (runtime !== record.runtime) throw new Error('HMR plugin runtime changed before disposal')
+          retired.push(record)
+          oldFibers.push(...fibers)
         } catch (err) {
-          this.ctx.logger.warn('failed to dispose plugin at %C', path)
+          this.ctx.logger.warn('failed to dispose plugin at %C', record.path)
           this.ctx.logger.warn(err)
+          disposalFailure ??= err
         }
+      }
+      await awaitDisposal(oldFibers)
+      oldBatchQuiescent = true
+      if (disposalFailure) throw disposalFailure
 
+      const replacements: Array<{ fibers: Fiber[]; path: string }> = []
+      for (const { plugin, filename, runtime, path } of records) {
         try {
-          reload(attempts[filename], runtime)
-          this.ctx.logger.info('reload plugin at %C', path)
+          const fibers = reload(attempts[filename], runtime)
+          attemptedFibers.push(...fibers)
+          replacements.push({ fibers, path })
+          if (fibers.length > 0) activatedReloads.set(plugin, { filename, runtime })
         } catch (err) {
           this.ctx.logger.warn('failed to reload plugin at %C', path)
           this.ctx.logger.warn(err)
           throw err
         }
       }
+
+      const activationResults = await Promise.allSettled(
+        replacements.map(({ fibers }) => awaitActivation(fibers)),
+      )
+      const activationFailures: unknown[] = []
+      activationResults.forEach((result, index) => {
+        if (result.status === 'fulfilled') return
+        const path = replacements[index]!.path
+        this.ctx.logger.warn('failed to reload plugin at %C', path)
+        this.ctx.logger.warn(result.reason)
+        activationFailures.push(result.reason)
+      })
+      if (activationFailures.length === 1) throw activationFailures[0]
+      if (activationFailures.length > 1) {
+        throw new AggregateError(activationFailures, 'HMR replacement plugins failed')
+      }
+      for (const { path } of records) this.ctx.logger.info('reload plugin at %C', path)
     } catch {
-      // Rollback: restore caches and re-register old plugins
-      rollback()
-      for (const [plugin, { filename, runtime }] of reloads) {
-        if (!runtime) continue
+      // Rollback: retire every attempted replacement before restoring the
+      // previous cache and plugin generation as one lifecycle batch.
+      const replacementFibers = new Set(attemptedFibers)
+      for (const { filename } of retired) {
         try {
+          const runtime = this.ctx.registry.get(attempts[filename])
+          if (!runtime) continue
+          for (const fiber of runtime.fibers) replacementFibers.add(fiber)
           this.ctx.registry.delete(attempts[filename])
-          reload(plugin, runtime)
         } catch (err) {
           this.ctx.logger.warn(err)
         }
       }
+      let replacementBatchQuiescent = false
+      try {
+        await awaitDisposal([...replacementFibers])
+        replacementBatchQuiescent = true
+      } catch (err) {
+        this.ctx.logger.warn(err)
+      } finally {
+        // Candidate disposers run against their own module generation. Cache
+        // restoration is unconditional even when that cleanup itself fails.
+        rollback()
+      }
+      if (!oldBatchQuiescent || !replacementBatchQuiescent) return
+
+      const restorations: Array<{ fibers: Fiber[]; path: string }> = []
+      for (const { plugin, runtime, path } of retired) {
+        try {
+          restorations.push({ fibers: reload(plugin, runtime), path })
+        } catch (err) {
+          this.ctx.logger.warn('failed to restore plugin at %C', path)
+          this.ctx.logger.warn(err)
+        }
+      }
+      const restorationResults = await Promise.allSettled(
+        restorations.map(({ fibers }) => awaitActivation(fibers)),
+      )
+      restorationResults.forEach((result, index) => {
+        if (result.status === 'fulfilled') return
+        this.ctx.logger.warn('failed to restore plugin at %C', restorations[index]!.path)
+        this.ctx.logger.warn(result.reason)
+      })
       return
     }
 
-    this.ctx.emit('hmr/reload', reloads)
-    this.stashed = new Set()
+    if (activatedReloads.size > 0 && !this.moduleReload.stopped) {
+      this.ctx.emit('hmr/reload', activatedReloads)
+    }
   }
 }
 

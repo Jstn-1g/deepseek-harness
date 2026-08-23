@@ -7,6 +7,18 @@ module caches, and reloads only the plugin entries that depend on changed
 application files. Changes to framework-level dependencies fall back to
 `loader.exit()`, letting the host process restart.
 
+Module replacement is a lifecycle batch. HMR removes every affected old
+runtime, waits for all of its fibers to finish teardown, mounts every
+replacement, and waits for all replacement fibers to activate before reporting
+success. If activation fails, HMR drains every attempted replacement, restores
+the previous module caches and plugin generation, and emits no success event.
+
+Debounced module edits run through one single-flight scheduler. Edits observed
+while a reload is active are retained for the next transaction, which reads the
+newest queued state from disk only after the current lifecycle batch settles.
+Dependency analysis is transaction-local, active cache gaps remain classified,
+and a batch that activates no replacement emits no `hmr/reload` event.
+
 Module watches canonicalize their existing base directory before opening
 Chokidar. Exact config watches likewise canonicalize the deepest existing
 ancestor, then restore any missing suffix. Callbacks and diagnostics retain the
@@ -50,4 +62,4 @@ spelling even when Windows supplied an 8.3 alias.
 | Event | Description |
 | --- | --- |
 | `hmr/change` | Emitted for changed files that are not handled by plugin reload or config reload. |
-| `hmr/reload` | Emitted after one or more plugin entries are reloaded. |
+| `hmr/reload` | Emitted after one or more replacement plugin entries finish activation; never emitted for an empty batch. |
