@@ -12,8 +12,9 @@ import { Context } from '@deepseek-ai/cordis'
 import AgentRegistry from '@deepseek-ai/dsh-agent'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import SessionStore from '@deepseek-ai/dsh-session'
+import { createScope } from '@deepseek-ai/dsh-scope'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
-import ToolRuntime, { defineContentToolFixture } from '@deepseek-ai/dsh-tools'
+import ToolRuntime, { defineContentToolFixture, defineTool } from '@deepseek-ai/dsh-tools'
 import { CallId, createMessage, createToolResultMessage, createUserMessage } from '@deepseek-ai/dsh-llm'
 import type { ContentBlock } from '@deepseek-ai/dsh-llm'
 import type { Session, SessionEvent, SessionId } from '@deepseek-ai/dsh-session'
@@ -370,5 +371,141 @@ describe('mux live view computation', () => {
     const frames = await collected
     const result = frames.find(f => f.type === 'session/event' && f.event.type === 'tool/result')
     expect(result?.type === 'session/event' && result.view).toEqual({ for: 'result', view: { card: 'terminal', output: 'done' } })
+  })
+})
+
+/**
+ * Reproduce Discussion #4166: a live agent shadows its preset's same-name tool,
+ * but cold history resolves only the preset standing layer.
+ */
+async function shadowedEditHistoryViews() {
+  const { ctx } = await harness()
+  const standingKey = { agentPreset: 'standard' }
+  let standingScope!: ReturnType<typeof createScope>
+  const standingOwner = await ctx.plugin(Object.assign((inner: Context) => {
+    standingScope = createScope(inner, standingKey)
+  }, { inject: ['tools'] }))
+  standingScope.ctx.tools.register(defineTool({
+    name: 'edit',
+    description: 'Built-in edit',
+    parameters: {
+      file_path: { type: 'string', required: true },
+      old_string: { type: 'string', required: true },
+      new_string: { type: 'string', required: true },
+    },
+    output: {
+      schema: { type: 'string' },
+      render: (_args, value) => [{ type: 'text', text: value }],
+    },
+    execute: () => Promise.resolve('unused'),
+    presentResult: args => ({
+      card: 'diff',
+      title: `Built-in edit ${args.file_path}`,
+      diffs: [{ path: args.file_path, oldText: args.old_string, newText: args.new_string }],
+    }),
+  }))
+  ctx.provide('agentPresets', {
+    standingKeyFor: () => Promise.resolve(standingKey),
+  } as never)
+  const api = createApiProxy(ctx, {
+    defaultModelSelection: () => ({ provider: 'p', model: 'm' }),
+    cwd: '/tmp',
+  })
+
+  const session = ctx.sessions.create('discussion-4166' as SessionId, {
+    meta: { cwd: '/tmp', agentPreset: 'standard' },
+  })
+  const agent = { id: session.id, session, status: 'idle' } as Agent
+  let agentScope!: ReturnType<typeof createScope>
+  const agentOwner = await ctx.plugin(Object.assign((inner: Context) => {
+    agentScope = createScope(inner, agent, { parent: standingKey })
+  }, { inject: ['tools'] }))
+  ;(agent as Agent & { ctx: Context }).ctx = agentScope.ctx
+  agentScope.ctx.tools.register(defineTool({
+    name: 'edit',
+    description: 'Agent-scoped better edit',
+    parameters: {
+      path: { type: 'string', required: true },
+      edits: {
+        type: 'array',
+        required: true,
+        items: { type: 'array', items: { type: 'string' } },
+      },
+    },
+    output: {
+      schema: { type: 'string' },
+      render: (_args, value) => [{ type: 'text', text: value }],
+    },
+    execute: () => Promise.resolve('unused'),
+    presentResult: args => ({
+      card: 'diff',
+      title: `Better edit ${args.path}`,
+      diffs: [{ path: args.path, oldText: 'before', newText: 'after' }],
+    }),
+  }))
+  const unregister = ctx.agents.register(agent)
+  let registered = true
+
+  const callId = CallId('discussion-4166-edit')
+  session.append('turn/start', { turn: 1 })
+  session.append('tool/call', {
+    turn: 1,
+    step: 1,
+    callId,
+    name: 'edit',
+    arguments: JSON.stringify({ path: 'src/example.ts', edits: [['before', 'after']] }),
+  })
+  session.append('tool/result', {
+    turn: 1,
+    step: 1,
+    message: createToolResultMessage({
+      callId,
+      content: [{ type: 'text', text: 'updated src/example.ts' }],
+      isError: false,
+    }),
+  }, { surfaceOp: 'append' })
+
+  const resultView = async (rpcId: string) => {
+    const response = await api.sessions.history({ rpcId: RpcId(rpcId), payload: { sessionId: session.id } })
+    if (!response.result.ok) throw new Error(response.result.error.message)
+    return response.result.value.events.find(entry =>
+      entry.event.type === 'tool/result'
+      && entry.event.data.message.source.callId === callId)?.view
+  }
+
+  try {
+    const live = await resultView('discussion-4166-live')
+    unregister()
+    registered = false
+    await agentScope.dispose()
+    const cold = await resultView('discussion-4166-cold')
+    return { live, cold }
+  } finally {
+    if (registered) unregister()
+    await agentScope.dispose()
+    await agentOwner.dispose()
+    await standingScope.dispose()
+    await standingOwner.dispose()
+  }
+}
+
+describe('session.history presenter scope (Discussion #4166)', () => {
+  it('renders an agent-scoped same-name tool through its live presenter', async () => {
+    const { live } = await shadowedEditHistoryViews()
+
+    expect(live).toEqual({
+      for: 'result',
+      view: {
+        card: 'diff',
+        title: 'Better edit src/example.ts',
+        diffs: [{ path: 'src/example.ts', oldText: 'before', newText: 'after' }],
+      },
+    })
+  })
+
+  it('preserves that presenter after the live agent is disposed', async () => {
+    const { live, cold } = await shadowedEditHistoryViews()
+
+    expect(cold).toEqual(live)
   })
 })
