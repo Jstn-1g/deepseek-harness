@@ -1,4 +1,5 @@
 import { mkdtempSync, readFileSync, statSync, unlinkSync } from 'node:fs'
+import { spawn as nodeSpawn, spawnSync as nodeSpawnSync } from 'node:child_process'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { describe, expect, it, vi } from 'vitest'
@@ -77,6 +78,15 @@ vi.mock('node:fs', async (importOriginal) => {
       }
       actual.unlinkSync(path)
     },
+  }
+})
+
+vi.mock('node:child_process', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:child_process')>()
+  return {
+    ...actual,
+    spawn: vi.fn(actual.spawn),
+    spawnSync: vi.fn(actual.spawnSync),
   }
 })
 
@@ -169,6 +179,17 @@ describe('spawnSubprocess', () => {
         .toThrow(`subprocess graceMs must be a positive finite number no greater than ${MAX_TIMER_DELAY_MS}`)
     },
   )
+
+  it('hides Windows console windows for managed child launches', async () => {
+    vi.mocked(nodeSpawn).mockClear()
+    const result = await finish(spawnSubprocess(spec('echo hi')))
+    expect(result.stdout.text).toBe('hi\n')
+    expect(nodeSpawn).toHaveBeenCalledWith(
+      expect.any(String),
+      expect.any(Array),
+      expect.objectContaining({ windowsHide: true }),
+    )
+  })
 
   it('captures stdout on success', async () => {
     const result = await finish(spawnSubprocess(spec('echo hello')))
@@ -773,13 +794,20 @@ describe.skipIf(process.platform === 'win32')('tree-survivor escalation (termina
 })
 
 describe('coverage seams', () => {
-  it('taskkillProcessTree ignores non-positive pids and contains a missing binary', () => {
+  it('taskkillProcessTree ignores non-positive pids and hides its helper process', () => {
+    vi.mocked(nodeSpawnSync).mockClear()
     expect(() => { taskkillProcessTree(-1) }).not.toThrow()
     expect(() => { taskkillProcessTree(0) }).not.toThrow()
+    expect(nodeSpawnSync).not.toHaveBeenCalled()
     // On POSIX there is no taskkill; spawnSync reports the failure in its
     // result and the function stays silent — the same containment Windows
     // relies on for an already-absent tree.
     expect(() => { taskkillProcessTree(2 ** 30) }).not.toThrow()
+    expect(nodeSpawnSync).toHaveBeenCalledWith(
+      'taskkill',
+      ['/PID', String(2 ** 30), '/T', '/F'],
+      { stdio: 'ignore', windowsHide: true },
+    )
   })
 
   it('covers the injected POSIX group paths on any host', async () => {

@@ -1,4 +1,5 @@
-import { describe, expect, it } from 'vitest'
+import { spawnSync as nodeSpawnSync } from 'node:child_process'
+import { describe, expect, it, vi } from 'vitest'
 import {
   createWindowsProcessInspector,
   isInvalidHandle,
@@ -11,6 +12,14 @@ import type {
   WindowsProcessInspectorInternals,
   WindowsProcessState,
 } from '@deepseek-ai/dsh-subprocess-local/src/windows-inspector.ts'
+
+vi.mock('node:child_process', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:child_process')>()
+  return {
+    ...actual,
+    spawnSync: vi.fn(actual.spawnSync),
+  }
+})
 
 function fakeInternals() {
   const entries: ProcessEntry[] = []
@@ -110,6 +119,25 @@ describe('WindowsProcessInspector (injected internals)', () => {
     const fake = fakeInternals()
     expect(createWindowsProcessInspector(fake.internals)).toBeInstanceOf(WindowsProcessInspector)
     expect(createWindowsProcessInspector()).toBeInstanceOf(WindowsProcessInspector)
+  })
+
+  it('hides the default taskkill helper for graceful and forced signals', () => {
+    vi.mocked(nodeSpawnSync).mockClear()
+    const inspector = createWindowsProcessInspector()
+    inspector.signalGroup(2 ** 30, 'SIGTERM')
+    inspector.signalGroup(2 ** 30, 'SIGKILL')
+    expect(nodeSpawnSync).toHaveBeenNthCalledWith(
+      1,
+      'taskkill',
+      ['/PID', String(2 ** 30), '/T'],
+      { stdio: 'ignore', windowsHide: true },
+    )
+    expect(nodeSpawnSync).toHaveBeenNthCalledWith(
+      2,
+      'taskkill',
+      ['/PID', String(2 ** 30), '/T', '/F'],
+      { stdio: 'ignore', windowsHide: true },
+    )
   })
 })
 
