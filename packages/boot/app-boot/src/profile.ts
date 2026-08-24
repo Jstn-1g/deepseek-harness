@@ -167,38 +167,150 @@ export function initProfile(dir: string, bundles: readonly string[]): void {
   if (!existsSync(workspacePath)) writeFileSync(workspacePath, PROFILE_PNPM_WORKSPACE)
 }
 
-/** Ensure `link` is a symlink to `target`, replacing a wrong or dangling link; a real directory throws. */
-function ensureSymlink(link: string, target: string): void {
+const SYMLINK_HEAL_RETRY_LIMIT = 16
+const SYMLINK_HEAL_RETRY_DELAY_MS = 1
+const symlinkHealRetryState = new Int32Array(new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT))
+const SYMLINK_BUSY_ERROR_CODES: ReadonlySet<string> = new Set(['EBUSY', 'EPERM'])
+const SYMLINK_READ_RETRY_CODES: ReadonlySet<string> = new Set(['ENOENT', 'EBUSY', 'EINVAL', 'EPERM'])
+const SYMLINK_UNLINK_RETRY_CODES: ReadonlySet<string> = new Set(['ENOENT', 'EBUSY', 'EPERM'])
+
+/** A real entry or a transient junction-creation view occupies the managed link path. */
+class ManagedSymlinkPathConflictError extends Error {}
+
+/** A competing healer wrote a different target after this attempt observed the stale link. */
+class ManagedSymlinkTargetConflictError extends Error {}
+
+/** Internal carrier that preserves the original filesystem error across retries. */
+class RetryableSymlinkRaceError extends Error {
+  readonly original: unknown
+
+  constructor(original: unknown) {
+    super('concurrent symlink heal must retry')
+    this.original = original
+  }
+}
+
+function errnoCode(error: unknown): string | undefined {
+  return (error as NodeJS.ErrnoException | null)?.code
+}
+
+function hasErrno(error: unknown, codes: ReadonlySet<string>): boolean {
+  return codes.has(errnoCode(error) ?? '')
+}
+
+function retrySymlinkRace(error: unknown): never {
+  throw new RetryableSymlinkRaceError(error)
+}
+
+function readManagedSymlink(link: string): string {
+  try {
+    return readlinkSync(link)
+  } catch (error) {
+    if (hasErrno(error, SYMLINK_READ_RETRY_CODES)) retrySymlinkRace(error)
+    throw error
+  }
+}
+
+interface SymlinkHealState {
+  createContended?: boolean
+  staleTarget?: string
+}
+
+function createManagedSymlink(link: string, target: string, state: SymlinkHealState): void {
+  try {
+    symlinkSync(target, link, 'junction')
+    return
+  } catch (error) {
+    const code = errnoCode(error)
+    if (code === 'EEXIST') {
+      state.createContended = true
+      retrySymlinkRace(error)
+    }
+    if (!hasErrno(error, SYMLINK_BUSY_ERROR_CODES)) throw error
+
+    // Windows reports sharing contention as EPERM/EBUSY, but the same codes
+    // can be genuine permission failures. Retry only if the destination now
+    // exists or cannot itself be inspected because it is busy.
+    let destinationContended = false
+    try {
+      lstatSync(link)
+      destinationContended = true
+    } catch (probeError) {
+      const probeCode = errnoCode(probeError)
+      if (hasErrno(probeError, SYMLINK_BUSY_ERROR_CODES)) destinationContended = true
+      else if (probeCode !== 'ENOENT') throw error
+    }
+    if (!destinationContended) throw error
+    state.createContended = true
+    retrySymlinkRace(error)
+  }
+}
+
+/** Make one race-aware attempt to create or repair a managed symlink. */
+function ensureSymlinkOnce(link: string, target: string, state: SymlinkHealState): void {
   let stat
   try {
     stat = lstatSync(link)
-  } catch {
-    // Missing link (first run) — created below. Any other lstat failure on a
-    // path we just created the parent of would resurface on symlinkSync.
+  } catch (error) {
+    const code = errnoCode(error)
+    if (hasErrno(error, SYMLINK_BUSY_ERROR_CODES)) retrySymlinkRace(error)
+    if (code !== 'ENOENT') throw error
     stat = undefined
   }
   if (stat !== undefined) {
     if (!stat.isSymbolicLink()) {
-      throw new Error(`dsh: ${link} exists and is not a symlink; remove it so dsh can manage the installation fallback`)
+      // Windows can briefly expose a junction being created by another
+      // process as an ordinary directory. The bounded outer retry separates
+      // that transient view from a persistent user-owned directory.
+      throw new ManagedSymlinkPathConflictError(`dsh: ${link} exists and is not a symlink; remove it so dsh can manage the installation fallback`)
     }
-    if (readlinkSync(link) === target) return
+    const currentTarget = readManagedSymlink(link)
+    if (currentTarget === target) return
+    if (state.createContended === true) {
+      throw new ManagedSymlinkTargetConflictError(`dsh: a concurrent fallback healer created ${link} with unexpected target ${currentTarget}`)
+    }
+    if (state.staleTarget === undefined) state.staleTarget = currentTarget
+    else if (currentTarget !== state.staleTarget) {
+      throw new ManagedSymlinkTargetConflictError(`dsh: ${link} changed from stale target ${state.staleTarget} to ${currentTarget} during concurrent fallback healing`)
+    }
+
+    // Narrow the stale-read window before unlinking. A same-target winner is
+    // already success; a different replacement visible here fails loud.
+    const confirmedTarget = readManagedSymlink(link)
+    if (confirmedTarget === target) return
+    if (confirmedTarget !== currentTarget) {
+      throw new ManagedSymlinkTargetConflictError(`dsh: ${link} changed from stale target ${currentTarget} to ${confirmedTarget} during concurrent fallback healing`)
+    }
     // unlink deletes the reparse point itself on Windows too; rmSync treats a
     // junction as a directory and throws EISDIR unless recursive.
-    unlinkSync(link)
-  }
-  try {
-    symlinkSync(target, link, 'junction')
-  } catch (error) {
-    // Concurrent launches heal the same fallback; losing the race to a
-    // process writing the identical link is success, anything else is not.
-    // The window between the lstat miss above and this write cannot be
-    // staged deterministically from the public API.
-    /* v8 ignore next 4 */
-    if ((error as NodeJS.ErrnoException).code !== 'EEXIST'
-      || !lstatSync(link).isSymbolicLink() || readlinkSync(link) !== target) {
+    try {
+      unlinkSync(link)
+    } catch (error) {
+      if (hasErrno(error, SYMLINK_UNLINK_RETRY_CODES)) retrySymlinkRace(error)
       throw error
     }
   }
+  createManagedSymlink(link, target, state)
+}
+
+/** Ensure `link` targets `target`; bounded retries converge concurrent same-target healers. */
+function ensureSymlink(link: string, target: string): void {
+  let lastError: unknown
+  const state: SymlinkHealState = {}
+  for (let attempt = 0; attempt < SYMLINK_HEAL_RETRY_LIMIT; attempt += 1) {
+    try {
+      ensureSymlinkOnce(link, target, state)
+      return
+    } catch (error) {
+      if (error instanceof RetryableSymlinkRaceError) lastError = error.original
+      else if (error instanceof ManagedSymlinkPathConflictError) lastError = error
+      else throw error
+      if (attempt + 1 < SYMLINK_HEAL_RETRY_LIMIT) {
+        Atomics.wait(symlinkHealRetryState, 0, 0, SYMLINK_HEAL_RETRY_DELAY_MS)
+      }
+    }
+  }
+  throw lastError
 }
 
 /**
@@ -215,8 +327,10 @@ function ensureSymlink(link: string, target: string): void {
  * resolve their own dependencies from their real directories (Node's default
  * symlink-following), so each package needs only its one flat link.
  * Idempotent: correct links are kept and moved installations are
- * re-pointed; a stale link to a vanished package stays until its name is
- * reused (dangling links are invisible to resolution).
+ * re-pointed; same-target concurrent healers converge through bounded
+ * retries, while persistent real entries and already-observed competing
+ * targets fail loud. A stale link to a vanished package stays until its name
+ * is reused (dangling links are invisible to resolution).
  * @param installAnchor - absolute path of the dsh app's package.json.
  * @param home - the Harness home; defaults to {@link resolveDshHome}.
  */

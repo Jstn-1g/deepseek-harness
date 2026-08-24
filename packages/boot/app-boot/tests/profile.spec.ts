@@ -4,7 +4,8 @@
  * empty-root composition, and the installation module-fallback healing.
  */
 
-import { lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import fs, { lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { syncBuiltinESMExports } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
@@ -20,6 +21,9 @@ import {
   resolveProfileDir,
   writeProfileManifest,
 } from '../src/index.ts'
+
+type MutableFs = { -readonly [Key in keyof typeof fs]: typeof fs[Key] }
+const mutableFs = fs as MutableFs
 
 const tmp = (): string => mkdtempSync(join(tmpdir(), 'dsh-profile-'))
 
@@ -255,6 +259,429 @@ describe('healProfilesModuleFallback', () => {
     healProfilesModuleFallback(anchor, home)
     expect(readlinkSync(join(fallback, 'dsh-app'))).toContain('app')
   })
+
+  it.each([
+    ['readlink', 'ENOENT'],
+    ['unlink', 'ENOENT'],
+    ['unlink', 'EBUSY'],
+    ['unlink', 'EPERM'],
+    ['symlink', 'EEXIST'],
+    ['symlink', 'EBUSY'],
+    ['symlink', 'EPERM'],
+  ] as const)(
+    'tolerates another healer replacing a stale link before %s reports %s',
+    (phase, code) => {
+      const anchor = stageInstallation({})
+      const target = join(anchor, '..')
+      const home = tmp()
+      const fallback = join(home, 'profiles', 'node_modules')
+      const link = join(fallback, 'dsh-app')
+      mkdirSync(fallback, { recursive: true })
+      symlinkSync(tmp(), link, 'junction')
+
+      const originalReadlink = mutableFs.readlinkSync
+      const originalSymlink = mutableFs.symlinkSync
+      const originalUnlink = mutableFs.unlinkSync
+      let raced = false
+      const loseRace = (): never => {
+        raced = true
+        if (phase !== 'symlink') originalUnlink(link)
+        originalSymlink(target, link, 'junction')
+        const error = new Error(`ENOENT: another healer replaced ${link}`) as NodeJS.ErrnoException
+        error.code = code
+        throw error
+      }
+
+      if (phase === 'readlink') {
+        mutableFs.readlinkSync = ((path) => {
+          if (!raced && path === link) return loseRace()
+          return originalReadlink(path)
+        }) as typeof mutableFs.readlinkSync
+      } else if (phase === 'unlink') {
+        mutableFs.unlinkSync = (path) => {
+          if (!raced && path === link) return loseRace()
+          originalUnlink(path)
+        }
+      } else {
+        mutableFs.symlinkSync = (targetPath, path, type) => {
+          if (!raced && path === link) return loseRace()
+          originalSymlink(targetPath, path, type)
+        }
+      }
+      syncBuiltinESMExports()
+
+      try {
+        expect(() => { healProfilesModuleFallback(anchor, home) }).not.toThrow()
+        expect(raced).toBe(true)
+        expect(readlinkSync(link)).toBe(target)
+      } finally {
+        mutableFs.readlinkSync = originalReadlink
+        mutableFs.symlinkSync = originalSymlink
+        mutableFs.unlinkSync = originalUnlink
+        syncBuiltinESMExports()
+      }
+    },
+  )
+
+  it.each([
+    ['readlink', undefined],
+    ['readlink', 'EIO'],
+    ['readlink', 'EPERM'],
+    ['unlink', 'EACCES'],
+  ] as const)(
+    'does not swallow a non-race %s failure with code %s',
+    (phase, code) => {
+      const anchor = stageInstallation({})
+      const home = tmp()
+      const fallback = join(home, 'profiles', 'node_modules')
+      const link = join(fallback, 'dsh-app')
+      mkdirSync(fallback, { recursive: true })
+      symlinkSync(tmp(), link, 'junction')
+
+      const originalReadlink = mutableFs.readlinkSync
+      const originalUnlink = mutableFs.unlinkSync
+      const failure = new Error(`${phase} denied`) as NodeJS.ErrnoException
+      if (code !== undefined) failure.code = code
+      const fail = (): never => { throw failure }
+      if (phase === 'readlink') {
+        mutableFs.readlinkSync = ((path) => {
+          if (path === link) return fail()
+          return originalReadlink(path)
+        }) as typeof mutableFs.readlinkSync
+      } else {
+        mutableFs.unlinkSync = (path) => {
+          if (path === link) return fail()
+          originalUnlink(path)
+        }
+      }
+      syncBuiltinESMExports()
+
+      try {
+        expect(() => { healProfilesModuleFallback(anchor, home) }).toThrow(failure)
+      } finally {
+        mutableFs.readlinkSync = originalReadlink
+        mutableFs.unlinkSync = originalUnlink
+        syncBuiltinESMExports()
+      }
+    },
+  )
+
+  it.each(['EBUSY', 'EINVAL', 'EPERM'] as const)(
+    'retries a transient %s while reading a concurrently replaced link',
+    (code) => {
+      const anchor = stageInstallation({})
+      const target = join(anchor, '..')
+      const home = tmp()
+      const fallback = join(home, 'profiles', 'node_modules')
+      const link = join(fallback, 'dsh-app')
+      mkdirSync(fallback, { recursive: true })
+      symlinkSync(tmp(), link, 'junction')
+
+      const originalReadlink = mutableFs.readlinkSync
+      let interrupted = false
+      mutableFs.readlinkSync = ((path) => {
+        if (!interrupted && path === link) {
+          interrupted = true
+          const error = new Error(`${code}: concurrent junction update`) as NodeJS.ErrnoException
+          error.code = code
+          throw error
+        }
+        return originalReadlink(path)
+      }) as typeof mutableFs.readlinkSync
+      syncBuiltinESMExports()
+
+      try {
+        expect(() => { healProfilesModuleFallback(anchor, home) }).not.toThrow()
+        expect(interrupted).toBe(true)
+        expect(readlinkSync(link)).toBe(target)
+      } finally {
+        mutableFs.readlinkSync = originalReadlink
+        syncBuiltinESMExports()
+      }
+    },
+  )
+
+  it.each(['directory', 'EBUSY', 'EPERM'] as const)(
+    'retries a transient %s view while inspecting a junction',
+    (view) => {
+      const anchor = stageInstallation({})
+      const target = join(anchor, '..')
+      const home = tmp()
+      const fallback = join(home, 'profiles', 'node_modules')
+      const link = join(fallback, 'dsh-app')
+      mkdirSync(fallback, { recursive: true })
+      symlinkSync(target, link, 'junction')
+
+      const originalLstat = mutableFs.lstatSync
+      let interrupted = false
+      mutableFs.lstatSync = ((path: Parameters<typeof lstatSync>[0]) => {
+        if (!interrupted && path === link) {
+          interrupted = true
+          if (view === 'directory') return originalLstat(tmp())
+          const error = new Error(`${view}: concurrent junction update`) as NodeJS.ErrnoException
+          error.code = view
+          throw error
+        }
+        return originalLstat(path)
+      }) as typeof mutableFs.lstatSync
+      syncBuiltinESMExports()
+
+      try {
+        expect(() => { healProfilesModuleFallback(anchor, home) }).not.toThrow()
+        expect(interrupted).toBe(true)
+        expect(readlinkSync(link)).toBe(target)
+      } finally {
+        mutableFs.lstatSync = originalLstat
+        syncBuiltinESMExports()
+      }
+    },
+  )
+
+  it('rejects a foreign EEXIST winner when the managed link was initially missing', () => {
+    const anchor = stageInstallation({})
+    const home = tmp()
+    const link = join(home, 'profiles', 'node_modules', 'dsh-app')
+    const competingTarget = tmp()
+    const originalSymlink = mutableFs.symlinkSync
+    let contended = false
+    mutableFs.symlinkSync = (targetPath, path, type) => {
+      if (!contended && path === link) {
+        contended = true
+        originalSymlink(competingTarget, path, type)
+        const error = new Error(`EEXIST: another healer created ${link}`) as NodeJS.ErrnoException
+        error.code = 'EEXIST'
+        throw error
+      }
+      originalSymlink(targetPath, path, type)
+    }
+    syncBuiltinESMExports()
+
+    try {
+      expect(() => { healProfilesModuleFallback(anchor, home) }).toThrow('concurrent fallback healer created')
+      expect(contended).toBe(true)
+      expect(readlinkSync(link)).toBe(competingTarget)
+    } finally {
+      mutableFs.symlinkSync = originalSymlink
+      syncBuiltinESMExports()
+    }
+  })
+
+  it.each(['EACCES', 'EPERM'] as const)(
+    'does not retry a create %s when the destination remains absent',
+    (code) => {
+      const anchor = stageInstallation({})
+      const home = tmp()
+      const link = join(home, 'profiles', 'node_modules', 'dsh-app')
+      const originalSymlink = mutableFs.symlinkSync
+      const failure = new Error(`${code}: cannot create ${link}`) as NodeJS.ErrnoException
+      failure.code = code
+      let attempts = 0
+      mutableFs.symlinkSync = (targetPath, path, type) => {
+        if (path === link) {
+          attempts += 1
+          throw failure
+        }
+        originalSymlink(targetPath, path, type)
+      }
+      syncBuiltinESMExports()
+
+      try {
+        expect(() => { healProfilesModuleFallback(anchor, home) }).toThrow(failure)
+        expect(attempts).toBe(1)
+        expect(() => { lstatSync(link) }).toThrow(/ENOENT/)
+      } finally {
+        mutableFs.symlinkSync = originalSymlink
+        syncBuiltinESMExports()
+      }
+    },
+  )
+
+  it.each([
+    ['EBUSY', 'success'],
+    ['EACCES', 'failure'],
+  ] as const)(
+    'handles create EPERM with a %s destination probe as %s',
+    (probeCode, outcome) => {
+      const anchor = stageInstallation({})
+      const target = join(anchor, '..')
+      const home = tmp()
+      const link = join(home, 'profiles', 'node_modules', 'dsh-app')
+      const originalLstat = mutableFs.lstatSync
+      const originalSymlink = mutableFs.symlinkSync
+      const createFailure = new Error(`EPERM: cannot create ${link}`) as NodeJS.ErrnoException
+      createFailure.code = 'EPERM'
+      let createAttempts = 0
+      let lstatAttempts = 0
+      mutableFs.lstatSync = ((path: Parameters<typeof lstatSync>[0]) => {
+        if (path === link) {
+          lstatAttempts += 1
+          if (lstatAttempts === 2) {
+            const error = new Error(`${probeCode}: cannot inspect ${link}`) as NodeJS.ErrnoException
+            error.code = probeCode
+            throw error
+          }
+        }
+        return originalLstat(path)
+      }) as typeof mutableFs.lstatSync
+      mutableFs.symlinkSync = (targetPath, path, type) => {
+        if (path === link) {
+          createAttempts += 1
+          if (createAttempts === 1) throw createFailure
+        }
+        originalSymlink(targetPath, path, type)
+      }
+      syncBuiltinESMExports()
+
+      try {
+        if (outcome === 'success') {
+          expect(() => { healProfilesModuleFallback(anchor, home) }).not.toThrow()
+          expect(readlinkSync(link)).toBe(target)
+          expect(createAttempts).toBe(2)
+        } else {
+          expect(() => { healProfilesModuleFallback(anchor, home) }).toThrow(createFailure)
+          expect(createAttempts).toBe(1)
+        }
+      } finally {
+        mutableFs.lstatSync = originalLstat
+        mutableFs.symlinkSync = originalSymlink
+        syncBuiltinESMExports()
+      }
+    },
+  )
+
+  it('does not retry a non-race lstat failure', () => {
+    const anchor = stageInstallation({})
+    const home = tmp()
+    const link = join(home, 'profiles', 'node_modules', 'dsh-app')
+    const originalLstat = mutableFs.lstatSync
+    const failure = new Error(`EACCES: cannot inspect ${link}`) as NodeJS.ErrnoException
+    failure.code = 'EACCES'
+    let attempts = 0
+    mutableFs.lstatSync = ((path: Parameters<typeof lstatSync>[0]) => {
+      if (path === link) {
+        attempts += 1
+        throw failure
+      }
+      return originalLstat(path)
+    }) as typeof mutableFs.lstatSync
+    syncBuiltinESMExports()
+
+    try {
+      expect(() => { healProfilesModuleFallback(anchor, home) }).toThrow(failure)
+      expect(attempts).toBe(1)
+    } finally {
+      mutableFs.lstatSync = originalLstat
+      syncBuiltinESMExports()
+    }
+  })
+
+  it('accepts a same-target winner observed by the pre-unlink confirmation', () => {
+    const anchor = stageInstallation({})
+    const target = join(anchor, '..')
+    const home = tmp()
+    const fallback = join(home, 'profiles', 'node_modules')
+    const link = join(fallback, 'dsh-app')
+    mkdirSync(fallback, { recursive: true })
+    symlinkSync(tmp(), link, 'junction')
+
+    const originalReadlink = mutableFs.readlinkSync
+    const originalSymlink = mutableFs.symlinkSync
+    const originalUnlink = mutableFs.unlinkSync
+    let reads = 0
+    mutableFs.readlinkSync = ((path) => {
+      if (path === link) {
+        reads += 1
+        if (reads === 2) {
+          originalUnlink(link)
+          originalSymlink(target, link, 'junction')
+        }
+      }
+      return originalReadlink(path)
+    }) as typeof mutableFs.readlinkSync
+    syncBuiltinESMExports()
+
+    try {
+      expect(() => { healProfilesModuleFallback(anchor, home) }).not.toThrow()
+      expect(readlinkSync(link)).toBe(target)
+    } finally {
+      mutableFs.readlinkSync = originalReadlink
+      syncBuiltinESMExports()
+    }
+  })
+
+  it('retries the same stale target after a transient unlink failure', () => {
+    const anchor = stageInstallation({})
+    const target = join(anchor, '..')
+    const home = tmp()
+    const fallback = join(home, 'profiles', 'node_modules')
+    const link = join(fallback, 'dsh-app')
+    mkdirSync(fallback, { recursive: true })
+    symlinkSync(tmp(), link, 'junction')
+
+    const originalUnlink = mutableFs.unlinkSync
+    let interrupted = false
+    mutableFs.unlinkSync = (path) => {
+      if (!interrupted && path === link) {
+        interrupted = true
+        const error = new Error(`EPERM: concurrent unlink of ${link}`) as NodeJS.ErrnoException
+        error.code = 'EPERM'
+        throw error
+      }
+      originalUnlink(path)
+    }
+    syncBuiltinESMExports()
+
+    try {
+      expect(() => { healProfilesModuleFallback(anchor, home) }).not.toThrow()
+      expect(interrupted).toBe(true)
+      expect(readlinkSync(link)).toBe(target)
+    } finally {
+      mutableFs.unlinkSync = originalUnlink
+      syncBuiltinESMExports()
+    }
+  })
+
+  it.each(['between reads', 'between attempts'] as const)(
+    'does not delete a different target written %s',
+    (timing) => {
+      const anchor = stageInstallation({})
+      const home = tmp()
+      const fallback = join(home, 'profiles', 'node_modules')
+      const link = join(fallback, 'dsh-app')
+      const competingTarget = tmp()
+      mkdirSync(fallback, { recursive: true })
+      symlinkSync(tmp(), link, 'junction')
+
+      const originalReadlink = mutableFs.readlinkSync
+      const originalSymlink = mutableFs.symlinkSync
+      const originalUnlink = mutableFs.unlinkSync
+      let reads = 0
+      mutableFs.readlinkSync = ((path) => {
+        if (path === link) {
+          reads += 1
+          if (reads === 2) {
+            originalUnlink(link)
+            originalSymlink(competingTarget, link, 'junction')
+            if (timing === 'between attempts') {
+              const error = new Error(`ENOENT: replaced ${link}`) as NodeJS.ErrnoException
+              error.code = 'ENOENT'
+              throw error
+            }
+          }
+        }
+        return originalReadlink(path)
+      }) as typeof mutableFs.readlinkSync
+      syncBuiltinESMExports()
+
+      try {
+        expect(() => { healProfilesModuleFallback(anchor, home) }).toThrow('changed from stale target')
+        expect(readlinkSync(link)).toBe(competingTarget)
+      } finally {
+        mutableFs.readlinkSync = originalReadlink
+        syncBuiltinESMExports()
+      }
+    },
+  )
 
   it('tolerates losing the concurrent-heal race to an identical link and rejects a different one', () => {
     // The EEXIST arm: a second process wrote the link between our lstat miss
