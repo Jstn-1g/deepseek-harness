@@ -30,7 +30,7 @@ The tool uses generic rendering with no locations. Its acknowledgement includes 
 
 The subagent seam exposes `ctx.subagents.reportFrom(child, content, { delivery, signal }): Promise<MessageId>`. The exact live child Agent is the sender credential. The continuation manager accepts only an Activation whose `handle.agent === child`, derives its direct parent from the child's durable header, and requires that id to resolve to a live parent Agent in the final synchronous authorization-and-send span. The API accepts no caller-selected recipient, ancestor, or sender fields.
 
-Roots, one-shot children, forged objects, stale Agents, and same-id replacements fail with `UNAUTHORIZED`. A closing child Activation fails with `ACTIVATION_CLOSING`; manager drain and pre-acceptance cancellation retain their existing lifecycle errors. A missing or send-rejecting direct parent fails with `PARENT_UNAVAILABLE` and `direct parent is not live; report was not delivered`. Failure returns no id, cold-resumes no parent, writes no offline mailbox, and mutates no absent-parent Session.
+Roots, one-shot children, forged objects, stale Agents, and same-id replacements fail with `UNAUTHORIZED`. A closing child Activation fails with `ACTIVATION_CLOSING`; manager-wide, explicit exact-root, and automatic non-continuation-parent scope drains retain the existing `DRAINING` lifecycle error. A missing or send-rejecting direct parent fails with `PARENT_UNAVAILABLE` and `direct parent is not live; report was not delivered`. Failure returns no id, cold-resumes no parent, writes no offline mailbox, and mutates no absent-parent Session.
 
 Nested reporting crosses exactly one edge. A grandchild reports to its direct child parent, never to the top-level coordinator. That intermediate child may explicitly report a derived update later.
 
@@ -104,9 +104,9 @@ A post-creation revocation check can reject the Activation only after the Agent 
 - The tool returns the parent message's stable `MessageId`; its inbox occurrence is not a separate public identity.
 - Only the exact resident child may report, and only to the exact live direct parent derived from durable lineage. The service has no recipient parameter or offline fallback.
 - Next-step delivery is the validated default: it wakes an idle parent or extends a running parent's turn at the nearest step boundary. Quiet delivery never wakes an idle parent.
-- Child cancellation or disposal after parent acceptance does not retract the report. Before acceptance, child disposal, drain, parent loss, or caller cancellation rejects the operation.
+- Child cancellation or disposal after parent acceptance does not retract the report. Before acceptance, child disposal, any applicable drain cutoff, parent loss, or caller cancellation rejects the operation.
 - Fresh and resumed Activations compose current setup contributions before publication. Grants wait for the next Activation; revocation is immediate for resident children.
-- Unit coverage pins visibility, allow-list behavior, both delivery modes, stable message and sender identities, nested routing, invalid senders, absent parents, cancellation, drain, revocation races, and the absence of Jobs or implicit final reporting.
+- Unit coverage pins visibility, allow-list behavior, both delivery modes, stable message and sender identities, nested routing, invalid senders, parent disposal before and after its Agent-scope drain cutoff, cancellation, explicit drain, revocation races, and the absence of Jobs or implicit final reporting.
 - The keyless assembled snapshot proves the real child tool, default next-step ordering before settlement, and durable parent framing.
 
 ### Accepted risks
@@ -115,4 +115,4 @@ The acceptance boundary is weaker than durable end-to-end delivery. A crash can 
 
 Next-step delivery can amplify model work when nested children report frequently. Reports waiting together share one step, and deployment ownership through `reportDelivery` bounds but does not remove that risk.
 
-Registry presence is the parent liveness signal. A host-owned parent whose `AgentHandle.dispose()` has started but has not yet unwound its scope can still accept and append a report that it will not act on in this process. Closing that gap requires an Agent-level disposal-start signal rather than subagent-layer inference.
+Registry presence is the parent liveness signal until Agent-scope cleanup begins. A host-owned parent whose `AgentHandle.dispose()` has started but is still waiting for its own quiescence can accept and append a report that it will not act on in this process. Scope cleanup publishes the exact-parent continuation drain cutoff and rejects later reports from that forest; closing the earlier gap requires an Agent-level disposal-start signal rather than subagent-layer inference.

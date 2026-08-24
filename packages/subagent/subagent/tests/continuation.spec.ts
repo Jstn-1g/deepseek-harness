@@ -728,6 +728,75 @@ describe('continuable child ownership', () => {
     // The top-level parent remains independently registered after its child settles.
     expect(ctx.agents.get(parent.id)).toBe(parent)
   })
+
+  it('does not leave a continuable Activation after its non-continuation parent is disposed', async () => {
+    const releaseChild = Promise.withResolvers<undefined>()
+    const adapter = new GatedAdapter([
+      { chunks: textResponse('child'), gate: releaseChild.promise },
+    ])
+    const { ctx } = await setupWith(adapter)
+    const parent = await ctx.agents.create({
+      sessionId: SessionId('disposable-parent'),
+      agentOptions: { provider: 'mock', model: 'mock' },
+    })
+    const started = await ctx.subagents.startContinuable(startSpec(parent.agent))
+    await vi.waitFor(() => { expect(adapter.requests).toHaveLength(1) })
+    const child = ctx.agents.get(started.childId)!
+    const manager = (ctx.subagents as unknown as {
+      continuations: { activations: Map<SessionId, unknown> }
+    }).continuations
+    observeCancel(child, () => { releaseChild.resolve(undefined) })
+
+    expect(manager.activations.has(parent.agent.id)).toBe(false)
+    expect(manager.activations.has(started.childId)).toBe(true)
+    try {
+      await parent.dispose()
+      expect(ctx.agents.get(parent.agent.id)).toBeUndefined()
+      await vi.waitFor(() => {
+        expect(manager.activations.has(started.childId)).toBe(false)
+      }, { timeout: 1_000 })
+    } finally {
+      releaseChild.resolve(undefined)
+      await waitNoActivation(ctx, started.childId)
+    }
+  })
+
+  it('logs descendant teardown failure while non-continuation parent disposal still releases both handles', async () => {
+    const releaseChild = Promise.withResolvers<undefined>()
+    const adapter = new GatedAdapter([
+      { chunks: textResponse('child'), gate: releaseChild.promise },
+    ])
+    const { ctx } = await setupWith(adapter)
+    const parent = await ctx.agents.create({
+      sessionId: SessionId('failing-disposable-parent'),
+      agentOptions: { provider: 'mock', model: 'mock' },
+    })
+    const started = await ctx.subagents.startContinuable(startSpec(parent.agent))
+    await vi.waitFor(() => { expect(adapter.requests).toHaveLength(1) })
+    const child = ctx.agents.get(started.childId)!
+    const manager = (ctx.subagents as unknown as {
+      continuations: { activations: Map<SessionId, { handle: { dispose(): Promise<void> } }> }
+    }).continuations
+    const activation = manager.activations.get(started.childId)!
+    const dispose = activation.handle.dispose.bind(activation.handle)
+    const errors: unknown[] = []
+    ctx.logger.error = ((error: unknown) => { errors.push(error) }) as typeof ctx.logger.error
+    activation.handle.dispose = async () => {
+      await dispose()
+      throw new Error('parent-scoped child reap failed')
+    }
+    observeCancel(child, () => { releaseChild.resolve(undefined) })
+
+    try {
+      await parent.dispose()
+      expect(errors.some(error => String(error).includes('parent-scoped child reap failed'))).toBe(true)
+      expect(ctx.agents.get(parent.agent.id)).toBeUndefined()
+      expect(manager.activations.has(started.childId)).toBe(false)
+    } finally {
+      releaseChild.resolve(undefined)
+      await waitNoActivation(ctx, started.childId)
+    }
+  })
 })
 
 describe('continuable durability and teardown', () => {
@@ -939,7 +1008,11 @@ describe('continuable durability and teardown', () => {
     await vi.waitFor(() => { expect(adapter.requests).toHaveLength(3) })
     const cancel = vi.spyOn(targetAgent, 'cancel')
 
-    const drained = ctx.subagents.drainContinuableChildren(parent, [target.childId, target.childId])
+    const drained = ctx.subagents.drainContinuableChildren(parent, [
+      target.childId,
+      target.childId,
+      SessionId('missing-selected-child'),
+    ])
 
     expect(cancel).toHaveBeenCalledWith({ kind: 'parent' })
     expect(ctx.agents.get(sibling.childId)).toBe(siblingAgent)
@@ -1000,7 +1073,7 @@ describe('continuable durability and teardown', () => {
       .rejects.toMatchObject({ code: 'UNAUTHORIZED' })
   })
 
-  it('finds scoped descendants after an intermediate one-shot Agent leaves the registry', async () => {
+  it('drains a continuable descendant before its intermediate one-shot parent leaves the registry', async () => {
     const releaseIntermediate = Promise.withResolvers<undefined>()
     const releaseDescendant = Promise.withResolvers<undefined>()
     const adapter = new GatedAdapter([
@@ -1021,21 +1094,99 @@ describe('continuable durability and teardown', () => {
     await vi.waitFor(() => { expect(adapter.requests).toHaveLength(2) })
 
     const intermediateId = intermediate.id
-    const disposingIntermediate = run.dispose()
-    releaseIntermediate.resolve(undefined)
-    await disposingIntermediate
-    expect(ctx.agents.get(intermediateId)).toBeUndefined()
-    expect(ctx.agents.get(descendant.childId)).toBeDefined()
     const cancellations: SessionId[] = []
     const descendantAgent = ctx.agents.get(descendant.childId)!
     observeCancel(descendantAgent, () => { cancellations.push(descendantAgent.id) })
-
-    const drained = ctx.subagents.drainContinuableDescendants([parent])
-
-    expect(cancellations).toEqual([descendant.childId])
+    let disposed = false
+    const disposingIntermediate = run.dispose()
+      .finally(() => { disposed = true })
+    releaseIntermediate.resolve(undefined)
+    await vi.waitFor(() => { expect(cancellations).toEqual([descendant.childId]) })
+    expect(disposed).toBe(false)
+    expect(ctx.agents.get(intermediateId)).toBe(intermediate)
+    expect(ctx.agents.get(descendant.childId)).toBe(descendantAgent)
     releaseDescendant.resolve(undefined)
-    await drained
+    await disposingIntermediate
+    expect(ctx.agents.get(intermediateId)).toBeUndefined()
     expect(ctx.agents.get(descendant.childId)).toBeUndefined()
+  })
+
+  it('awaits admitted child materialization before a non-continuation parent disposes', async () => {
+    const { ctx } = await setup([])
+    const parent = await ctx.agents.create({
+      sessionId: SessionId('materializing-parent'),
+      agentOptions: { provider: 'mock', model: 'mock' },
+    })
+    const manager = (ctx.subagents as unknown as {
+      continuations: { ownerCtx: Context }
+    }).continuations
+    const agents = manager.ownerCtx.agents
+    const create = agents.create.bind(agents)
+    const published = Promise.withResolvers<SessionId>()
+    const releaseMaterialization = Promise.withResolvers<undefined>()
+    const createSpy = vi.spyOn(agents, 'create').mockImplementation(async (options) => {
+      const handle = await create(options)
+      published.resolve(handle.agent.id)
+      await releaseMaterialization.promise
+      return handle
+    })
+
+    try {
+      const starting = ctx.subagents.startContinuable(startSpec(parent.agent))
+      const childId = await published.promise
+      let disposed = false
+      const disposingParent = parent.dispose().finally(() => { disposed = true })
+      await Promise.resolve()
+      expect(disposed).toBe(false)
+
+      releaseMaterialization.resolve(undefined)
+      await expect(starting).rejects.toMatchObject({ code: 'DRAINING' })
+      await disposingParent
+      expect(ctx.agents.get(parent.agent.id)).toBeUndefined()
+      expect(ctx.agents.get(childId)).toBeUndefined()
+    } finally {
+      releaseMaterialization.resolve(undefined)
+      createSpy.mockRestore()
+    }
+  })
+
+  it('retires a parent-scope cutoff when its exact root already left the registry', async () => {
+    const releaseChild = Promise.withResolvers<undefined>()
+    const adapter = new GatedAdapter([
+      { chunks: textResponse('child'), gate: releaseChild.promise },
+    ])
+    const { ctx, parent } = await setupWith(adapter)
+    const started = await ctx.subagents.startContinuable(startSpec(parent))
+    await vi.waitFor(() => { expect(adapter.requests).toHaveLength(1) })
+    const child = ctx.agents.get(started.childId)!
+    const manager = (ctx.subagents as unknown as {
+      continuations: {
+        closingScopes: Map<Agent, Set<Agent>>
+        drainParentScope(parent: Agent): Promise<void>
+      }
+    }).continuations
+    const registry = ctx.agents as unknown as {
+      store: Map<SessionId, unknown>
+    }
+    const parentEntry = registry.store.get(parent.id)
+    expect(parentEntry).toBeDefined()
+    registry.store.delete(parent.id)
+
+    try {
+      await expect(ctx.subagents.reportFrom(child, message('no live parent'), {
+        delivery: 'quiet',
+        signal: testSignal,
+      })).rejects.toMatchObject({ code: 'PARENT_UNAVAILABLE' })
+
+      const drained = manager.drainParentScope(parent)
+      releaseChild.resolve(undefined)
+      await drained
+      expect(manager.closingScopes.has(parent)).toBe(false)
+    } finally {
+      if (parentEntry !== undefined) registry.store.set(parent.id, parentEntry)
+      releaseChild.resolve(undefined)
+      await waitNoActivation(ctx, started.childId)
+    }
   })
 
   it('awaits and rolls back an admitted materialization below a scoped root', async () => {
@@ -1207,7 +1358,7 @@ describe('continuable durability and teardown', () => {
 })
 
 describe('continuable review regressions', () => {
-  it('rechecks exact parent liveness after cold-resume materialization', async () => {
+  it('closes cold-resume materialization before allowing same-id parent replacement', async () => {
     const { ctx } = await setup([textResponse('first')])
     const parentId = SessionId('replaceable-parent')
     const originalParent = await ctx.agents.create({
@@ -1218,7 +1369,10 @@ describe('continuable review regressions', () => {
     await waitNoActivation(ctx, started.childId)
 
     const manager = (ctx.subagents as unknown as {
-      continuations: { ownerCtx: Context }
+      continuations: {
+        ownerCtx: Context
+        closingScopes: Map<Agent, Set<Agent>>
+      }
     }).continuations
     const ownerAgents = manager.ownerCtx.agents
     const originalResume = ownerAgents.resume.bind(ownerAgents)
@@ -1235,21 +1389,27 @@ describe('continuable review regressions', () => {
       ctx,
       originalParent.agent,
       started.childId,
-      message('must not cross parent replacement'),
+      message('must not survive parent disposal'),
     )
     await resumed.promise
-    await originalParent.dispose()
+    const disposingParent = originalParent.dispose()
+    await vi.waitFor(() => {
+      expect(manager.closingScopes.has(originalParent.agent)).toBe(true)
+    })
+    releaseResume.resolve(undefined)
+
+    await expect(delivery).rejects.toMatchObject({ code: 'DRAINING' })
+    await disposingParent
+    expect(manager.closingScopes.has(originalParent.agent)).toBe(false)
     const replacement = await ctx.agents.create({
       sessionId: parentId,
       agentOptions: { provider: 'mock', model: 'mock' },
     })
-    releaseResume.resolve(undefined)
 
-    await expect(delivery).rejects.toMatchObject({ code: 'UNAUTHORIZED' })
     resumeSpy.mockRestore()
     await waitNoActivation(ctx, started.childId)
     const loaded = await ctx.sessionPersistence.load(started.childId)
-    expect(hasUserText(loaded.events, 'must not cross parent replacement')).toBe(false)
+    expect(hasUserText(loaded.events, 'must not survive parent disposal')).toBe(false)
     await replacement.dispose()
   })
 
