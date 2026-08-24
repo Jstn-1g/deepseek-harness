@@ -55,12 +55,22 @@
  * @module @deepseek-ai/dsh-llm-pi-ai
  */
 
+import { cleanupSessionResources } from '@earendil-works/pi-ai'
 import type { Context } from '@deepseek-ai/cordis'
+import type { Agent } from '@deepseek-ai/dsh-agent'
 import { launchEnvironmentOf } from '@deepseek-ai/dsh-launch-environment'
 import { assertUsableApiKey, LlmError } from '@deepseek-ai/dsh-llm'
-import type { AdapterRegistrationHandle, DirectoryRegistrationHandle, LlmConfigurableProvider } from '@deepseek-ai/dsh-llm'
+import type {
+  AdapterRegistrationHandle,
+  DirectoryRegistrationHandle,
+  GenerateOptions,
+  LlmConfigurableProvider,
+  PreparedAdapterCall,
+} from '@deepseek-ai/dsh-llm'
+import type { Session } from '@deepseek-ai/dsh-session'
 import { deepEqualJson, installSettingsSection, settingsNamespace } from '@deepseek-ai/dsh-settings'
 import { PiAiAdapter } from './adapter.ts'
+import type { PiAiAdapterOptions } from './adapter.ts'
 import { authContextFrom, credentialStoreFrom } from './auth.ts'
 import { catalogProviderIds } from './catalog.ts'
 import { assertServiceable, Config, resolveProfiles } from './config.ts'
@@ -88,6 +98,31 @@ export const name = 'llm-pi-ai'
 export const inject = ['llm']
 
 const NS = settingsNamespace('llm-pi-ai')
+
+/**
+ * Plugin-private adapter wrapper that assigns session-keyed SDK resources to
+ * their exact live Agent before provider I/O starts. Keeping this out of
+ * {@link PiAiAdapterOptions} avoids turning Harness lifecycle wiring into a
+ * public adapter-construction contract.
+ */
+class AgentOwnedPiAiAdapter extends PiAiAdapter {
+  constructor(
+    options: PiAiAdapterOptions,
+    private readonly ownSessionResources: (sessionId: GenerateOptions['sessionId']) => void,
+  ) {
+    super(options)
+  }
+
+  override prepareCall(provider: string, model: string, signal?: AbortSignal): Promise<PreparedAdapterCall> {
+    return super.prepareCall(provider, model, signal).then(prepared => ({
+      model: prepared.model,
+      stream: (options) => {
+        this.ownSessionResources(options.sessionId)
+        return prepared.stream(options)
+      },
+    }))
+  }
+}
 
 /**
  * The registry captures these per route; a change here must re-register.
@@ -139,6 +174,46 @@ function directoryEntries(
 
 /** Register one generic pi-ai adapter for all configured provider routes. */
 export function apply(ctx: Context, config: Config): void {
+  const ownedAgents = new WeakSet<Agent>()
+  const agentlessSessions = new WeakSet<Session>()
+  const releaseSessionResources = (sessionId: Session['id']): void => {
+    try {
+      cleanupSessionResources(String(sessionId))
+    } catch (error: unknown) {
+      ctx.logger.warn(
+        `llm-pi-ai: cleanup failed for session "${sessionId}": ${String(error)}`,
+      )
+    }
+  }
+  const ownSessionResources = (sessionId: GenerateOptions['sessionId']): void => {
+    if (sessionId === undefined) return
+    const agent = ctx.get('agents')?.get(sessionId)
+    if (agent !== undefined) {
+      if (ownedAgents.has(agent)) return
+      // The Agent scope outlives this plugin's observation fiber during a
+      // whole-root unload. Its ordered teardown first quiesces model work, then
+      // disposes this effect while the exact Agent/Session identity is stable.
+      agent.ctx.effect(
+        () => () => { releaseSessionResources(agent.id) },
+        `llm-pi-ai: session resources (${agent.id})`,
+      )
+      // Publish only after effect registration commits: a scope-disposal race
+      // may reject registration, and a retained WeakSet entry would make a
+      // later request skip ownership even though no disposer exists.
+      ownedAgents.add(agent)
+      return
+    }
+    const session = ctx.get('sessions')?.get(sessionId)
+    if (session !== undefined) agentlessSessions.add(session)
+  }
+  ctx.on('session/disposed', (session: Session) => {
+    // Direct LLM callers may own a live Session without an Agent. Their
+    // explicit store lifecycle is the only available exact ownership seam;
+    // those callers own stream quiescence before they detach the Session.
+    if (!agentlessSessions.delete(session)) return
+    releaseSessionResources(session.id)
+  })
+
   let current: () => Config = () => config
   let lastRaw: Config | undefined
   let memoized: ReadonlyMap<string, ResolvedPiAiProviderProfile> | undefined
@@ -192,7 +267,7 @@ export function apply(ctx: Context, config: Config): void {
   // through `ctx` per call, so they stay correct across the collection rebuilds
   // a configuration change causes, and a sign-in survives one.
   const auth = { credentials: credentialStoreFrom(ctx), authContext: authContextFrom(ctx) }
-  const adapter = new PiAiAdapter({
+  const adapter = new AgentOwnedPiAiAdapter({
     profiles,
     resolveApiKey,
     auth,
@@ -203,7 +278,7 @@ export function apply(ctx: Context, config: Config): void {
         + ` sending that message as provider-neutral content (${reason})`,
       )
     },
-  })
+  }, ownSessionResources)
   // Independent of the route set: signing in is what makes a route worth
   // adding, so the flows are offered before any profile names their provider.
   // Scoped to the authorization seam rather than injected outright, because a
