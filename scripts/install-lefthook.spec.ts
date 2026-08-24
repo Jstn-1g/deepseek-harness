@@ -13,7 +13,7 @@ import {
   writeFileSync,
 } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { dirname, isAbsolute, join, resolve } from 'node:path'
+import { dirname, isAbsolute, join, relative, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { afterEach, describe, expect, it } from 'vitest'
 import { removeFixtureSafely, unlinkFixtureLinks } from './test-fixture-cleanup.ts'
@@ -552,6 +552,142 @@ describe('worktree-local Lefthook installer', { timeout: 30_000 }, () => {
       expect(result.status, result.stderr).toBe(0)
       expect(git(fixture, root, ['config', '--worktree', '--get', 'core.hooksPath'])).toBe(hooksPath(fixture, root))
     }
+  })
+
+  it('accepts macOS-precomposed Git config paths for a decomposed checkout path', async () => {
+    const decomposedName = 'main-c\u0327'
+    expect(decomposedName.normalize('NFC')).not.toBe(decomposedName)
+    const fixture = createFixture({ main: decomposedName })
+    const simulatedDarwinEnv = {
+      DSH_TEST_LEFTHOOK_DARWIN_PATHS: '1',
+      DSH_TEST_LEFTHOOK_PRECOMPOSE_CONFIG_OUTPUT: '1',
+      NODE_ENV: 'test',
+      VITEST: 'true',
+    }
+
+    const result = await runInstaller(fixture, fixture.main, simulatedDarwinEnv)
+
+    expect(result.status, result.stderr).toBe(0)
+    expect(git(fixture, fixture.main, ['config', '--worktree', '--get', 'core.hooksPath'])).toBe(
+      hooksPath(fixture, fixture.main),
+    )
+    expect(existsSync(join(hooksPath(fixture, fixture.main), 'pre-commit'))).toBe(true)
+
+    const repeated = await runInstaller(fixture, fixture.main, simulatedDarwinEnv)
+    expect(repeated.status, repeated.stderr).toBe(0)
+
+    const oldHooks = hooksPath(fixture, fixture.main)
+    const markerPath = join(oldHooks, '.dsh-lefthook-owned')
+    const marker = JSON.parse(readFileSync(markerPath, 'utf8')) as { hooksPath: string }
+    marker.hooksPath = oldHooks.normalize('NFC')
+    expect(marker.hooksPath).not.toBe(oldHooks)
+    writeFileSync(markerPath, `${JSON.stringify(marker)}\n`)
+    const movedRoot = join(fixture.container, 'moved-main')
+    renameSync(fixture.main, movedRoot)
+
+    const moved = await runInstaller(fixture, movedRoot, {
+      DSH_TEST_LEFTHOOK_DARWIN_PATHS: '1',
+      NODE_ENV: 'test',
+      VITEST: 'true',
+    })
+
+    expect(moved.status, moved.stderr).toBe(0)
+    expect(git(fixture, movedRoot, ['config', '--worktree', '--get', 'core.hooksPath'])).toBe(
+      hooksPath(fixture, movedRoot),
+    )
+  })
+
+  it.skipIf(process.platform === 'darwin')(
+    'keeps canonically equivalent absolute paths distinct off macOS',
+    async () => {
+      const fixture = createFixture({ main: 'main-c\u0327' })
+      const first = await runInstaller(fixture, fixture.main)
+      expect(first.status, first.stderr).toBe(0)
+      const ownedHooks = hooksPath(fixture, fixture.main)
+      const composedHooks = ownedHooks.normalize('NFC')
+      expect(composedHooks).not.toBe(ownedHooks)
+      git(fixture, fixture.main, ['config', '--worktree', 'core.hooksPath', composedHooks])
+
+      const result = await runInstaller(fixture, fixture.main)
+
+      expect(result.status).toBe(1)
+      expect(result.stderr).toContain('refusing to replace worktree-scoped core.hooksPath')
+      expect(git(
+        fixture,
+        fixture.main,
+        ['config', '--worktree', '--get', 'core.hooksPath'],
+      )).toBe(composedHooks)
+    },
+  )
+
+  it.skipIf(process.platform === 'darwin')(
+    'ignores the Darwin path override outside the Vitest fixture',
+    async () => {
+      const fixture = createFixture({ main: 'main-c\u0327' })
+      const first = await runInstaller(fixture, fixture.main)
+      expect(first.status, first.stderr).toBe(0)
+      const ownedHooks = hooksPath(fixture, fixture.main)
+      const composedHooks = ownedHooks.normalize('NFC')
+      git(fixture, fixture.main, ['config', '--worktree', 'core.hooksPath', composedHooks])
+
+      const result = await runInstaller(fixture, fixture.main, {
+        DSH_TEST_LEFTHOOK_DARWIN_PATHS: '1',
+        NODE_ENV: 'production',
+        VITEST: 'false',
+      })
+
+      expect(result.status).toBe(1)
+      expect(result.stderr).toContain('refusing to replace worktree-scoped core.hooksPath')
+      expect(git(
+        fixture,
+        fixture.main,
+        ['config', '--worktree', '--get', 'core.hooksPath'],
+      )).toBe(composedHooks)
+    },
+  )
+
+  it('restores the precomposed hook-path value when Lefthook fails', async () => {
+    const fixture = createFixture({ main: 'main-c\u0327' })
+    const first = await runInstaller(fixture, fixture.main)
+    expect(first.status, first.stderr).toBe(0)
+    const ownedHooks = hooksPath(fixture, fixture.main)
+    const composedHooks = ownedHooks.normalize('NFC')
+    git(fixture, fixture.main, ['config', '--worktree', 'core.hooksPath', composedHooks])
+
+    const result = await runInstaller(fixture, fixture.main, {
+      DSH_TEST_LEFTHOOK_DARWIN_PATHS: '1',
+      DSH_TEST_LEFTHOOK_FAIL: '1',
+      DSH_TEST_LEFTHOOK_PRECOMPOSE_CONFIG_OUTPUT: '1',
+      NODE_ENV: 'test',
+      VITEST: 'true',
+    })
+
+    expect(result.status).toBe(1)
+    expect(result.stderr).toContain('exit status 77')
+    expect(git(
+      fixture,
+      fixture.main,
+      ['config', '--worktree', '--get', 'core.hooksPath'],
+    )).toBe(composedHooks)
+  })
+
+  it('does not adopt a relative spelling of an owned absolute hooks path', async () => {
+    const fixture = createFixture()
+    const first = await runInstaller(fixture, fixture.main)
+    expect(first.status, first.stderr).toBe(0)
+    const ownedHooks = hooksPath(fixture, fixture.main)
+    const relativeHooks = relative(fixture.main, ownedHooks)
+    git(fixture, fixture.main, ['config', '--worktree', 'core.hooksPath', relativeHooks])
+
+    const result = await runInstaller(fixture, fixture.main)
+
+    expect(result.status).toBe(1)
+    expect(result.stderr).toContain('refusing to replace worktree-scoped core.hooksPath')
+    expect(git(
+      fixture,
+      fixture.main,
+      ['config', '--worktree', '--get', 'core.hooksPath'],
+    )).toBe(relativeHooks)
   })
 
   it('preserves user-owned hook paths unless an inherited value is explicitly overridden', async () => {

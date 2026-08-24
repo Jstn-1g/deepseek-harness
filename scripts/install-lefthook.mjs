@@ -66,7 +66,16 @@ function capture(command, args, options = {}) {
 }
 
 function git(args, root, options = {}) {
-  return capture('git', args, { ...options, cwd: root })
+  const result = capture('git', args, { ...options, cwd: root })
+  // The regression fixture models macOS Git precomposing config output while
+  // rev-parse continues to report the filesystem's decomposed path spelling.
+  if (
+    testOverrideEnabled('DSH_TEST_LEFTHOOK_PRECOMPOSE_CONFIG_OUTPUT')
+    && args[0] === 'config'
+  ) {
+    result.stdout = result.stdout.normalize('NFC')
+  }
+  return result
 }
 
 function nulValues(result) {
@@ -220,7 +229,10 @@ function assertWorktreeConfigFiles(root, commonDirectory, commonConfigPath, curr
     }
     if (extensionEnabled) continue
     if (!hasDirectConfigEntries(root, configPath)) continue
-    const isCurrent = normalizedPath(configPath) === normalizedPath(currentConfigPath)
+    const isCurrent = samePathValue(
+      normalizedPath(configPath),
+      normalizedPath(currentConfigPath),
+    )
     const owner = isCurrent ? 'current' : 'sibling'
     throw new Error(
       `cannot enable extensions.worktreeConfig while ${owner} dormant worktree config `
@@ -517,10 +529,14 @@ function inspectOwnedHooksDirectory(hooksPath) {
 function isRegisteredOwnedHooksPath(commonDirectory, hooksPath) {
   const normalizedHooksPath = normalizedPath(hooksPath)
   const isRegistered = registeredWorktreeConfigPaths(commonDirectory).some(
-    configPath => normalizedPath(join(dirname(configPath), HOOKS_DIRECTORY)) === normalizedHooksPath,
+    configPath => samePathValue(
+      normalizedPath(join(dirname(configPath), HOOKS_DIRECTORY)),
+      normalizedHooksPath,
+    ),
   )
   if (!isRegistered) return false
-  return inspectOwnedHooksDirectory(hooksPath)?.hooksPath === hooksPath
+  const ownedHooksPath = inspectOwnedHooksDirectory(hooksPath)?.hooksPath
+  return ownedHooksPath !== undefined && samePathValue(ownedHooksPath, hooksPath)
 }
 
 function ensureOwnedHooksDirectory(hooksPath) {
@@ -566,8 +582,25 @@ function configSource(entry) {
   return `${entry.origin}: ${JSON.stringify(entry.value)}`
 }
 
+function testOverrideEnabled(name) {
+  return process.env.NODE_ENV === 'test'
+    && process.env.VITEST === 'true'
+    && process.env[name] === '1'
+}
+
+function precomposedPathValue(path) {
+  return process.platform === 'darwin'
+    || testOverrideEnabled('DSH_TEST_LEFTHOOK_DARWIN_PATHS')
+    ? path.normalize('NFC')
+    : path
+}
+
+function samePathValue(left, right) {
+  return precomposedPathValue(left) === precomposedPathValue(right)
+}
+
 function normalizedPath(path) {
-  const normalized = resolve(path)
+  const normalized = precomposedPathValue(resolve(path))
   return process.platform === 'win32' ? normalized.toLowerCase() : normalized
 }
 
@@ -579,7 +612,8 @@ function configOriginPath(origin, root) {
 
 function originIsFile(origin, root, configPath) {
   const originPath = configOriginPath(origin, root)
-  return originPath !== undefined && normalizedPath(originPath) === normalizedPath(configPath)
+  return originPath !== undefined
+    && samePathValue(normalizedPath(originPath), normalizedPath(configPath))
 }
 
 function refuseInheritedHooksPath(entry) {
@@ -729,9 +763,10 @@ async function main() {
     )
     let ownedHooksDirectory
     let copiedWorktreePathIsOwned = false
-    if (worktreePath !== undefined && worktreePath !== hooksPath) {
+    if (worktreePath !== undefined && !samePathValue(worktreePath, hooksPath)) {
       ownedHooksDirectory = inspectOwnedHooksDirectory(hooksPath)
-      const worktreePathIsRelocated = ownedHooksDirectory?.hooksPath === worktreePath
+      const worktreePathIsRelocated = ownedHooksDirectory !== undefined
+        && samePathValue(ownedHooksDirectory.hooksPath, worktreePath)
       copiedWorktreePathIsOwned = !worktreePathIsRelocated
         && isRegisteredOwnedHooksPath(commonDirectory, worktreePath)
       if (!worktreePathIsRelocated && !copiedWorktreePathIsOwned) {
@@ -740,14 +775,18 @@ async function main() {
     }
     const directWorktreePathIsOwned = worktreePath !== undefined
       && (
-        worktreePath === hooksPath
-        || ownedHooksDirectory?.hooksPath === worktreePath
+        samePathValue(worktreePath, hooksPath)
+        || (
+          ownedHooksDirectory !== undefined
+          && samePathValue(ownedHooksDirectory.hooksPath, worktreePath)
+        )
         || copiedWorktreePathIsOwned
       )
     const effectiveEntry = effectiveConfigEntry(root, 'core.hooksPath')
     if (effectiveEntry !== undefined) {
       const effectivePathIsOwned = effectiveEntry.scope === 'worktree'
-        && effectiveEntry.value === worktreePath
+        && worktreePath !== undefined
+        && samePathValue(effectiveEntry.value, worktreePath)
         && directWorktreePathIsOwned
         && originIsFile(effectiveEntry.origin, root, worktreeConfigPath)
       if (!effectivePathIsOwned) {
@@ -766,8 +805,8 @@ async function main() {
     ownedHooksDirectory = ensureOwnedHooksDirectory(hooksPath)
     if (
       worktreePath !== undefined
-      && worktreePath !== hooksPath
-      && ownedHooksDirectory.hooksPath !== worktreePath
+      && !samePathValue(worktreePath, hooksPath)
+      && !samePathValue(ownedHooksDirectory.hooksPath, worktreePath)
       && !copiedWorktreePathIsOwned
     ) {
       throw new Error(`hooks directory ownership changed while relocating ${JSON.stringify(worktreePath)}`)
@@ -785,7 +824,7 @@ async function main() {
       if (
         installedEntry === undefined
         || installedEntry.scope !== 'worktree'
-        || installedEntry.value !== hooksPath
+        || !samePathValue(installedEntry.value, hooksPath)
         || !originIsFile(installedEntry.origin, root, worktreeConfigPath)
       ) {
         throw new Error('new worktree-local core.hooksPath did not become the effective direct worktree value')
