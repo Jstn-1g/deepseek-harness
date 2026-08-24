@@ -53,3 +53,28 @@ export function validateTarballPayload(files: readonly string[], context: string
     throw new Error(`${context} publishes source map ${file}`)
   }
 }
+
+/**
+ * Reject exports that point at files excluded by the publication payload policy.
+ * This receives the packed manifest: source manifests may expose workspace-only
+ * navigation that pnpm removes while producing the tarball.
+ * @param manifest - manifest embedded in a packed npm tarball.
+ * @param context - tarball identity named in the failure.
+ */
+export function validatePublishedExportTargets(manifest: unknown, context: string): void {
+  if (manifest === null || typeof manifest !== 'object' || Array.isArray(manifest)) return
+  const exportsField = (manifest as Record<string, unknown>).exports
+
+  const visit = (value: unknown): void => {
+    if (typeof value === 'string') {
+      if (isForbiddenPublicationFile(value)) {
+        throw new Error(`${context} exports forbidden publication path ${value}`)
+      }
+      return
+    }
+    if (value === null || typeof value !== 'object') return
+    for (const child of Object.values(value)) visit(child)
+  }
+
+  visit(exportsField)
+}

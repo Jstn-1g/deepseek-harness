@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest'
 import {
   hasTypertRemoteNavigation,
   isForbiddenPublicationFile,
+  validatePublishedExportTargets,
   validateTarballPayload,
 } from './publication-payload.ts'
 
@@ -65,6 +66,26 @@ describe('publication payload policy', () => {
       'package/lib/types/index.d.ts',
       'package/lib/styles/base.css',
     ])).not.toThrow()
+  })
+
+  it('rejects packed exports that point at omitted source or map files', () => {
+    expect(() => {
+      validatePublishedExportTargets({ exports: { './src/*': './src/*' } }, 'fixture.tgz')
+    }).toThrow('fixture.tgz exports forbidden publication path ./src/*')
+    expect(() => {
+      validatePublishedExportTargets({ exports: { './debug-map': { default: './lib/index.js.map' } } }, 'fixture.tgz')
+    }).toThrow('fixture.tgz exports forbidden publication path ./lib/index.js.map')
+  })
+
+  it('accepts nested runtime and type exports from the packed payload', () => {
+    expect(() => {
+      validatePublishedExportTargets({
+        exports: {
+          '.': { types: './lib/types/index.d.ts', default: './lib/index.js' },
+          './package.json': './package.json',
+        },
+      }, 'fixture.tgz')
+    }).not.toThrow()
   })
 
   it('recognizes only the canonical Host-for-Client export pair', () => {

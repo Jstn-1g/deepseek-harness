@@ -15,7 +15,8 @@ import {
   officialClientBuildEnvironment,
   readClientBuildRecord,
 } from '../client-build-environment.ts'
-import { validateTarballPayload } from '../publication-payload.ts'
+import { validatePublishedExportTargets, validateTarballPayload } from '../publication-payload.ts'
+import type { PackedManifest } from './tarball.ts'
 
 /**
  * Dependency sections a consumer must publish after, because npm resolves them
@@ -306,8 +307,13 @@ export abstract class ReleaseFamily {
    * Check what a member's packed tarball carries.
    * @param member - the packed member.
    * @param files - every path inside its tarball.
+   * @param manifest - manifest embedded in the tarball.
    */
-  abstract validatePayload(member: ReleaseMember, files: readonly string[]): void
+  abstract validatePayload(
+    member: ReleaseMember,
+    files: readonly string[],
+    manifest: PackedManifest,
+  ): void
 
   /**
    * The executable that proves this family's artifacts install and run, or
@@ -351,9 +357,11 @@ class DshFamily extends ReleaseFamily {
    * Reject source and declaration-map members, the repository's publication policy.
    * @param member - the packed member.
    * @param files - every path inside its tarball.
+   * @param manifest - manifest embedded in the tarball.
    */
-  validatePayload(member: ReleaseMember, files: readonly string[]): void {
+  validatePayload(member: ReleaseMember, files: readonly string[], manifest: PackedManifest): void {
     validateTarballPayload(files, member.name)
+    validatePublishedExportTargets(manifest, member.name)
   }
 
   readonly installedEntry = { packageName: '@deepseek-ai/dsh', binPath: 'lib/bin.js' }
@@ -397,8 +405,9 @@ class VendorFamily extends ReleaseFamily {
    * decides and `pnpm pack` already enforces.
    * @param member - the packed member.
    * @param files - every path inside its tarball.
+   * @param _manifest - manifest embedded in the tarball.
    */
-  validatePayload(member: ReleaseMember, files: readonly string[]): void {
+  validatePayload(member: ReleaseMember, files: readonly string[], _manifest: PackedManifest): void {
     if (files.length === 0) throw new Error(`${member.name} packed an empty tarball`)
   }
 

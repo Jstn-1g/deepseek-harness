@@ -103,7 +103,7 @@ registry 的两个行为决定了「怎么尝试一次发布」。写入之间�
 | `publish` | 上面那三态 |
 | `process` / `tarball` | 启动命令、读取打包 tarball 的唯一正家，其中的入口守卫让每个脚本都可被 import |
 
-dsh 族套用仓库的发布 payload 策略（拒绝源码与声明映射）。vendored 族保留上游 payload，因为那些 manifest 导出 `./src/*`，去掉 `src` 会发出一个导出映射指向不存在文件的包。
+dsh 族套用仓库的发布 payload 策略（拒绝源码与声明映射）。源码 manifest 保留 `./src/*`，供仓库测试和开发工具使用；根 pnpm `beforePacking` 钩子则从每个 dsh tarball 内的 manifest 中删除这一确切源码目标。内存中的 publint 视图应用同一钩子，发布族校验则读取打包后的 manifest，拒绝任何仍指向 `src` 或源码映射的 export 目标。vendored 族保留上游 payload 与源码 export，因为这些包会发布相应的源码树。
 
 ### workflow 形状：PR/push 上 pack，从手动 dispatch 工作流发布
 
@@ -155,6 +155,10 @@ dsh 的验证会一并安装 vendored 族的 pack 产物。harness 的包把 ven
 **在发布期改写依赖范围。** 与协议相比，改写逻辑只在 CI 执行过，本机 `pnpm install` 看不出它是否正确，而且每次发布都要重来一遍。
 
 **在 CI 里执行 bump 并把版本推回仓库。** 需要给 workflow 仓库写权限，且发布分支上的版本 commit 会与人的 commit 竞争。bump 与 commit 留在本地，CI 只核对与上传。
+
+**从 dsh 源码 manifest 中删除 `./src/*`。** 仓库测试与开发期 fallback 会通过该 export 访问未打包模块，因此直接删除会混淆 checkout 导航与消费方约定。仅在打包时改写，能让两种视图各自如实表达内容。
+
+**为满足 export map 而发布 dsh 源码。** 这会扩展受支持的包 payload，并推翻只发布已构建运行时产物和声明产物的策略。从打包后的 manifest 中删除源码目标，既保留较小的 payload，也不会再宣传不存在的文件。
 
 ## 后果
 

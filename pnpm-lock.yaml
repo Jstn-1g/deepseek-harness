@@ -8,6 +8,8 @@ overrides:
   '@deepseek-ai/cosmokit': link:vendor/cosmokit
   '@deepseek-ai/schemastery': link:vendor/schemastery
 
+pnpmfileChecksum: sha256-R+JiJtzbwdZa9enT/BxSN6LlDW5DhqVgieFDdkv6tVs=
+
 patchedDependencies:
   node-pty@1.2.0-beta.15: b40ae545608897914bd25fb009c97eeac478c34e8a910298ddcb01b746534bb0
 

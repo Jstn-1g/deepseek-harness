@@ -103,7 +103,7 @@ The entity in this domain is a **release family**: a set of packages sharing one
 | `publish` | the three registry states above |
 | `process` / `tarball` | the one home for spawning commands and for reading a packed tarball, including the entry guard that keeps every script importable |
 
-The dsh family applies the repository's publication payload policy, which rejects sources and declaration maps. The vendored family keeps upstream's payload, because those manifests export `./src/*` and dropping `src` would publish an export map pointing at absent files.
+The dsh family applies the repository's publication payload policy, which rejects sources and declaration maps. Its source manifests retain `./src/*` for repository tests and development tools, while the root pnpm `beforePacking` hook removes that exact source target from the manifest embedded in each dsh tarball. The in-memory publint view applies the same hook, and family validation reads the packed manifest and rejects any remaining export target under `src` or in a source map. The vendored family keeps upstream's payload and source exports because those packages publish the matching source tree.
 
 ### Workflow shape: pack on PR/push, publish from a manual dispatch workflow
 
@@ -155,6 +155,10 @@ This Agent Note replaces the version scheme and the release-set boundary in [art
 **Rewriting dependency ranges at publication time.** Compared with the protocol, the rewrite runs only in CI, a local `pnpm install` cannot show whether it is correct, and it repeats on every release.
 
 **Running bump in CI and pushing the version back.** It needs repository write permission for the workflow, and a version commit on the release branch races human commits. Bump and commit stay local; CI checks and uploads.
+
+**Removing `./src/*` from dsh source manifests.** Repository tests and development fallbacks address unbundled modules through that export, so removing it would conflate checkout navigation with the consumer contract. The pack-only rewrite keeps both views truthful.
+
+**Publishing dsh source to satisfy the export map.** That would expand the supported package payload and reverse the policy that publishes only built runtime and declaration artifacts. Removing the source target from the packed manifest keeps the smaller payload without advertising absent files.
 
 ## Consequences
 

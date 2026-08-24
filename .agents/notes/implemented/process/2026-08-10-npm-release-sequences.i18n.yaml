@@ -2,5 +2,5 @@
 # side as of the last confirmed-consistent state. Both languages carry equal authority;
 # after editing either side, bring the other along and re-record with:
 #   pnpm run verify-translation-pairing --write .agents/notes/implemented/process/2026-08-10-npm-release-sequences.md
-2026-08-10-npm-release-sequences.md: 487f2dbe717375b2adb7daf18550799544d2e147
-2026-08-10-npm-release-sequences.zh.md: d9b7ca0022da66e76ef162b8de906c7d0f974636
+2026-08-10-npm-release-sequences.md: 9bb771e6edc92fa5fae7575e098cbea468ac4b3e
+2026-08-10-npm-release-sequences.zh.md: 6929deefee6efa103255545fbe5ac6612a069504

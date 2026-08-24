@@ -232,11 +232,17 @@ describe('release families', () => {
     const vendor = releaseFamily('vendor')
     const harness = member('packages/a/library', '@deepseek-ai/dsh-library')
     const vendored = member('vendor/cordis', '@deepseek-ai/cordis')
+    const sourceExport = { exports: { './src/*': './src/*' } }
+    const runtimeExport = { exports: { '.': './lib/index.js' } }
 
-    expect(() => { dsh.validatePayload(harness, ['package/lib/index.js', 'package/src/index.ts']) })
+    expect(() => { dsh.validatePayload(harness, ['package/lib/index.js', 'package/src/index.ts'], runtimeExport) })
       .toThrow(/publishes source file/)
-    expect(() => { vendor.validatePayload(vendored, ['package/lib/index.js', 'package/src/index.ts']) }).not.toThrow()
-    expect(() => { vendor.validatePayload(vendored, []) }).toThrow(/empty tarball/)
+    expect(() => { dsh.validatePayload(harness, ['package/lib/index.js'], sourceExport) })
+      .toThrow(/exports forbidden publication path/)
+    expect(() => {
+      vendor.validatePayload(vendored, ['package/lib/index.js', 'package/src/index.ts'], sourceExport)
+    }).not.toThrow()
+    expect(() => { vendor.validatePayload(vendored, [], sourceExport) }).toThrow(/empty tarball/)
   })
 
   it('drives the installed entry only for the family that publishes one', () => {

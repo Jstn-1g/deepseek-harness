@@ -21,6 +21,9 @@ export interface PackedIdentity {
   readonly version: string
 }
 
+/** Parsed manifest embedded in a packed npm tarball. */
+export type PackedManifest = Readonly<Record<string, unknown>>
+
 /**
  * List a tarball's members.
  * @param tarball - absolute tarball path.
@@ -33,11 +36,23 @@ export function tarballFiles(tarball: string): string[] {
 /**
  * Read a packed tarball's own manifest.
  * @param tarball - absolute tarball path.
+ * @returns The parsed manifest embedded in the tarball.
+ */
+export function packedManifest(tarball: string): PackedManifest {
+  const manifest: unknown = JSON.parse(capture('tar', ['-xOzf', tarball, 'package/package.json']))
+  if (manifest === null || typeof manifest !== 'object' || Array.isArray(manifest)) {
+    throw new Error(`${tarball} has no manifest`)
+  }
+  return manifest as PackedManifest
+}
+
+/**
+ * Read a packed tarball's own identity.
+ * @param tarball - absolute tarball path.
  * @returns The name and version the tarball declares.
  */
 export function packedIdentity(tarball: string): PackedIdentity {
-  const manifest: unknown = JSON.parse(capture('tar', ['-xOzf', tarball, 'package/package.json']))
-  if (manifest === null || typeof manifest !== 'object') throw new Error(`${tarball} has no manifest`)
+  const manifest = packedManifest(tarball)
   const { name, version } = manifest as Record<string, unknown>
   if (typeof name !== 'string' || typeof version !== 'string') throw new Error(`${tarball} manifest lacks name/version`)
   return { name, version }

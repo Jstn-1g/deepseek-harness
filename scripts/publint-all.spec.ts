@@ -1,9 +1,10 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { spawnSync } from 'node:child_process'
 import { afterEach, describe, expect, it } from 'vitest'
+import { publicationFiles } from './publint-all.ts'
 
 const repositoryRoot = fileURLToPath(new URL('..', import.meta.url))
 const runner = fileURLToPath(new URL('./publint-all.ts', import.meta.url))
@@ -17,6 +18,7 @@ function fixture(options: {
   exportPath?: string
   indexSource?: string
   files?: Record<string, string>
+  sourceNavigation?: boolean
 } = {}): string {
   const root = mkdtempSync(join(tmpdir(), 'dsh-publint-all-'))
   roots.push(root)
@@ -30,7 +32,10 @@ function fixture(options: {
     engines: { node: '>=22.19' },
     sideEffects: false,
     files: ['lib'],
-    exports: { '.': { default: options.exportPath ?? './lib/index.js' } },
+    exports: {
+      '.': { default: options.exportPath ?? './lib/index.js' },
+      ...(options.sourceNavigation === true ? { './src/*': './src/*' } : {}),
+    },
   }, null, 2)}\n`)
   writeFileSync(join(packageDir, 'README.md'), '# Probe\n')
   writeFileSync(join(packageDir, 'lib/index.js'), options.indexSource ?? 'export const probe = true\n')
@@ -71,6 +76,25 @@ describe('publint package runner', () => {
     const result = run(fixture({ exportPath: './lib/missing.js' }))
     expect(result.status).toBe(1)
     expect(result.stdout).toContain('missing.js')
+  })
+
+  it('stages the pack-transformed manifest for publint', () => {
+    const root = fixture({ sourceNavigation: true })
+    const path = 'packages/core/probe'
+    const directory = join(root, path)
+    const manifest = JSON.parse(readFileSync(join(directory, 'package.json'), 'utf8')) as Record<string, unknown>
+    const packageJson = publicationFiles({ path, directory, manifest })
+      .find(file => file.name === 'package/package.json')
+    if (packageJson === undefined) throw new Error('staged package.json is missing')
+    const data = packageJson.data
+    const bytes = data instanceof ArrayBuffer ? new Uint8Array(data) : data
+    const published = JSON.parse(typeof bytes === 'string' ? bytes : Buffer.from(bytes).toString('utf8')) as {
+      exports: Record<string, unknown>
+    }
+
+    expect(manifest.exports).toHaveProperty('./src/*', './src/*')
+    expect(published.exports).not.toHaveProperty('./src/*')
+    expect(published.exports).toHaveProperty('.', { default: './lib/index.js' })
   })
 
   it('accepts published relative JavaScript and CSS targets', () => {

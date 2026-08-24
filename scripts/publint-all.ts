@@ -8,20 +8,26 @@ import {
 } from 'node:fs'
 import { availableParallelism } from 'node:os'
 import { dirname, posix, relative, resolve, sep } from 'node:path'
+import { pathToFileURL } from 'node:url'
 import { parseArgs } from 'node:util'
 import { publint, type Message, type PackFile } from 'publint'
 import { formatMessage } from 'publint/utils'
 import ts from 'typescript'
+import { isEntry } from './release/process.ts'
 
 const CONCURRENCY_ENV = 'DSH_PUBLINT_CONCURRENCY'
 const repositoryRoot = resolve(import.meta.dirname, '..')
+interface PackingHooks {
+  beforePacking: (manifest: Record<string, unknown>) => Record<string, unknown>
+}
+const pnpmfile = await import(pathToFileURL(resolve(repositoryRoot, '.pnpmfile.mjs')).href) as { hooks: PackingHooks }
 const { values: options } = parseArgs({
   args: process.argv.slice(2),
   options: { 'packages-root': { type: 'string' } },
 })
 const packagesRoot = resolve(options['packages-root'] ?? repositoryRoot)
 
-interface PackageTarget {
+export interface PackageTarget {
   path: string
   directory: string
   manifest: PackageManifest
@@ -74,7 +80,7 @@ function publintConcurrency(total: number): number {
   return Math.min(total, availableParallelism())
 }
 
-function publicationFiles(target: PackageTarget): PackFile[] {
+export function publicationFiles(target: PackageTarget): PackFile[] {
   const paths = new Set<string>()
   addPath(resolve(target.directory, 'package.json'), paths)
   const declared = Array.isArray(target.manifest.files)
@@ -97,10 +103,15 @@ function publicationFiles(target: PackageTarget): PackFile[] {
 
   return [...paths]
     .sort()
-    .map(path => ({
-      name: `package/${relative(target.directory, path).split(sep).join('/')}`,
-      data: readFileSync(path),
-    }))
+    .map((path) => {
+      const name = `package/${relative(target.directory, path).split(sep).join('/')}`
+      const data = name === 'package/package.json'
+        ? Buffer.from(`${JSON.stringify(pnpmfile.hooks.beforePacking(
+          target.manifest as unknown as Record<string, unknown>,
+        ), null, 2)}\n`)
+        : readFileSync(path)
+      return { name, data }
+    })
 }
 
 function addPath(path: string, paths: Set<string>): void {
@@ -233,11 +244,15 @@ function printResult(result: PublintResult): void {
   }
 }
 
-const packages = workspacePackages()
-const concurrency = publintConcurrency(packages.length)
-console.log(`publint-all: linting ${packages.length} package(s) with ${concurrency} worker(s).`)
+async function main(): Promise<void> {
+  const packages = workspacePackages()
+  const concurrency = publintConcurrency(packages.length)
+  console.log(`publint-all: linting ${packages.length} package(s) with ${concurrency} worker(s).`)
 
-const results = await runAll(packages, concurrency)
-for (const result of results) printResult(result)
+  const results = await runAll(packages, concurrency)
+  for (const result of results) printResult(result)
 
-if (results.some(result => result.status === 'failed')) process.exit(1)
+  if (results.some(result => result.status === 'failed')) process.exitCode = 1
+}
+
+if (isEntry(import.meta.url)) await main()
