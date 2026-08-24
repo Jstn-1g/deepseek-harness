@@ -155,6 +155,12 @@ describe.skipIf(!hasPwsh)('persistent pwsh through a real cordis.yml Loader comp
     ))
     expect(hereString).toBe('alpha\nbeta')
 
+    const fixedPromptOutput = text(await execute(
+      'fixed-prompt-output',
+      "Write-Output '__DSH_PERSISTENT_PWSH_PROMPT__ '; Start-Sleep -Milliseconds 800; Write-Output 'late output'",
+    ))
+    expect(fixedPromptOutput).toBe('__DSH_PERSISTENT_PWSH_PROMPT__ \nlate output')
+
     const large = text(await execute('large-output', '1..12050 | ForEach-Object { $_ }'))
     expect(large.startsWith('1\n2\n3\n')).toBe(true)
     expect(large).toContain('<response clipped>')

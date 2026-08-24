@@ -101,15 +101,24 @@ type StubMode =
   | 'with-echo'
   | 'exit-after-send'
   | 'prompt-collision'
+  | 'prompt-race'
+  | 'finish-prompt-race'
+  | 'private-prompt-race'
+  | 'finish-private-prompt-race'
+  | 'wrapper-echo-prompt'
+  | 'truncated-prompt'
+  | 'fallback-end-exit'
 
 const START_PATTERN = /__DSH_PERSISTENT_PWSH_START_[^_]+(?:-[^_]+)*__/
 const END_PATTERN = /__DSH_PERSISTENT_PWSH_END_[^:]+:/
+const SHELL_PROMPT_PATTERN = /__DSH_PERSISTENT_PWSH_PROMPT_[^_]+(?:-[^_]+)*__ /
 
 class StubTerminalSession implements TerminalBackendSession {
   readonly motd = '__DSH_PERSISTENT_PWSH_PROMPT__ '
   readonly pid = 123
   statusValue: TerminalSessionStatus = { kind: 'running' }
   scrollback = this.motd
+  prompt = this.motd
   closed: string[] = []
   mode: StubMode
   sends = 0
@@ -124,6 +133,7 @@ class StubTerminalSession implements TerminalBackendSession {
   startSend(request: TerminalSendRequest): TerminalSendOperation {
     this.sends += 1
     if (request.text.startsWith('function prompt')) {
+      this.prompt = SHELL_PROMPT_PATTERN.exec(request.text)?.[0] ?? this.motd
       if (this.mode === 'init-exit') {
         this.statusValue = { kind: 'exited', exitCode: 1, signal: null }
         return this.operation(Promise.resolve(this.result('', 'session_exit')))
@@ -131,7 +141,7 @@ class StubTerminalSession implements TerminalBackendSession {
       if (this.mode === 'init-timeout') {
         return this.operation(Promise.resolve(this.result('', 'timeout')))
       }
-      return this.operation(Promise.resolve(this.result(this.motd, 'stdin_read')))
+      return this.operation(Promise.resolve(this.result(this.prompt, 'stdin_read')))
     }
     if (this.mode === 'send-error') throw new Error('stub send failed')
     if (this.throwOnSend) throw new Error('PTY session has exited')
@@ -141,7 +151,7 @@ class StubTerminalSession implements TerminalBackendSession {
           const start = START_PATTERN.exec(request.text)?.[0]
           const end = END_PATTERN.exec(request.text)?.[0]
           const output = this.mode === 'end-on-abort'
-            ? `${start ?? ''}\ninterrupted\n${end ?? ''}130\n${this.motd}`
+            ? `${start ?? ''}\ninterrupted\n${end ?? ''}130\n${this.prompt}`
             : 'partial output'
           this.scrollback += output
           resolve(this.result(output, 'stdin_read'))
@@ -161,13 +171,13 @@ class StubTerminalSession implements TerminalBackendSession {
         this.scrollback += output
         return this.operation(Promise.resolve(this.result(output, 'inferred_idle')))
       }
-      const output = `pwsh: syntax error\n${this.motd}`
+      const output = `pwsh: syntax error\n${this.prompt}`
       this.scrollback += output
       return this.operation(Promise.resolve(this.result(output, 'stdin_read')))
     }
     if (this.mode === 'prompt-only' || this.mode === 'prompt-crlf') {
       const newline = this.mode === 'prompt-crlf' ? '\r\n' : '\n'
-      const output = `pwsh: syntax error${newline}${this.motd}${newline}`
+      const output = `pwsh: syntax error${newline}${this.prompt}${newline}`
       this.scrollback += output
       return this.operation(Promise.resolve(this.result(output, 'stdin_read')))
     }
@@ -175,10 +185,49 @@ class StubTerminalSession implements TerminalBackendSession {
     this.pendingText = ''
     const start = START_PATTERN.exec(sent)?.[0]
     const end = END_PATTERN.exec(sent)?.[0]
+    if (this.mode === 'prompt-race') {
+      const output = `${start ?? ''}\nuntrusted log line\n${this.motd}`
+      this.scrollback += output
+      this.pendingText = sent
+      this.mode = 'finish-prompt-race'
+      return this.operation(Promise.resolve(this.result(output, 'inferred_idle')))
+    }
+    if (this.mode === 'finish-prompt-race') {
+      const output = `\nlate output\n${end ?? ''}0\n${this.prompt}`
+      this.scrollback += output
+      return this.operation(Promise.resolve(this.result(output, 'stdin_read')))
+    }
+    if (this.mode === 'private-prompt-race') {
+      const output = `${start ?? ''}\nuntrusted script output\n${this.prompt}`
+      this.scrollback += output
+      this.pendingText = sent
+      this.mode = 'finish-private-prompt-race'
+      return this.operation(Promise.resolve(this.result(output, 'inferred_idle')))
+    }
+    if (this.mode === 'finish-private-prompt-race') {
+      const output = `\nlate private output\n${end ?? ''}0\n${this.prompt}`
+      this.scrollback += output
+      return this.operation(Promise.resolve(this.result(output, 'stdin_read')))
+    }
+    if (this.mode === 'wrapper-echo-prompt') {
+      const output = `${sent}\npwsh: wrapper parse error\n${this.prompt}`
+      this.scrollback += output
+      return this.operation(Promise.resolve(this.result(output, 'inferred_idle')))
+    }
+    if (this.mode === 'truncated-prompt') {
+      const output = `pwsh: truncated parse error\n${this.prompt}`
+      this.scrollback += output
+      return this.operation(Promise.resolve(this.result(output, 'inferred_idle', true)))
+    }
+    if (this.mode === 'fallback-end-exit') {
+      const output = `fallback before torn end\n${end ?? ''}`
+      this.statusValue = { kind: 'exited', exitCode: 9, signal: null }
+      return this.operation(Promise.resolve(this.result(output, 'session_exit')))
+    }
     if (this.mode === 'with-echo') {
       // The PSReadLine echo renders the submitted wrapper before the real
       // markers; the tool must strip it from the captured result.
-      const output = `${sent}\n${start ?? ''}\nhello from stub\n${end ?? ''}0\n${this.motd}`
+      const output = `${sent}\n${start ?? ''}\nhello from stub\n${end ?? ''}0\n${this.prompt}`
       this.scrollback += output
       return this.operation(Promise.resolve(this.result(output, 'stdin_read')))
     }
@@ -195,8 +244,8 @@ class StubTerminalSession implements TerminalBackendSession {
       return this.operation(Promise.resolve(settled))
     }
     if (this.mode === 'incremental-fallback') {
-      const incremental = `${start ?? ''}\nincrement\n${this.motd}`
-      return this.operation(Promise.resolve(this.result(this.motd, 'stdin_read')), incremental)
+      const incremental = `${start ?? ''}\nincrement\n${this.prompt}`
+      return this.operation(Promise.resolve(this.result(this.prompt, 'stdin_read')), incremental)
     }
     if (this.mode === 'torn-status') {
       const output = `${start ?? ''}\nhello from stub\n${end ?? ''}`
@@ -205,22 +254,22 @@ class StubTerminalSession implements TerminalBackendSession {
       return this.operation(Promise.resolve(this.result(output, 'inferred_idle')))
     }
     if (this.mode === 'finish-torn-status') {
-      const output = `7\n${this.motd}`
+      const output = `7\n${this.prompt}`
       this.scrollback += output
       return this.operation(Promise.resolve(this.result(output, 'stdin_read')))
     }
     if (this.mode === 'end-only') {
-      const output = `recovered output\n${end ?? ''}0\n${this.motd}`
+      const output = `recovered output\n${end ?? ''}0\n${this.prompt}`
       this.scrollback += output
       return this.operation(Promise.resolve(this.result(output, 'stdin_read')))
     }
     const commandOutput = this.mode === 'large'
       ? 'x'.repeat(100)
       : this.mode === 'nonzero' ? ''
-        : this.mode === 'prompt-collision' ? this.motd
+        : this.mode === 'prompt-collision' ? this.prompt
           : 'hello from stub'
     const exitCode = this.mode === 'nonzero' ? 7 : 0
-    const output = `${start ?? ''}\n${commandOutput}\n${end ?? ''}${exitCode}\n${this.motd}`
+    const output = `${start ?? ''}\n${commandOutput}\n${end ?? ''}${exitCode}\n${this.prompt}`
     this.scrollback += output
     if (this.mode === 'exit' || this.mode === 'signal-exit' || this.mode === 'unknown-exit') {
       const exitedOutput = `${start ?? ''}\nhello from stub\n`
@@ -281,8 +330,8 @@ class StubTerminalSession implements TerminalBackendSession {
     this.statusValue = { kind: 'exited', exitCode: 0, signal: null }
   }
 
-  private result(viewport: string, waitReason: TerminalWaitReason) {
-    return { viewport, waitReason, sessionStatus: this.statusValue, truncated: false }
+  private result(viewport: string, waitReason: TerminalWaitReason, truncated = false) {
+    return { viewport, waitReason, sessionStatus: this.statusValue, truncated }
   }
 
   private operation(done: Promise<ReturnType<StubTerminalSession['result']>>, delta = ''): TerminalSendOperation {
@@ -371,13 +420,92 @@ describe('tool-pwsh-persistent', () => {
     const session = stub.sessions[0]!
 
     session.mode = 'prompt-collision'
-    expect(text(await call(ctx, owner, 'complete prompt collision'))).toBe(session.motd)
+    expect(text(await call(ctx, owner, 'complete prompt collision'))).toBe(session.prompt)
+  })
+
+  it('waits for the nonce status when untrusted output ends with the fixed prompt', async () => {
+    const { ctx, owner, stub } = await setup({ backendType: 'stub' })
+    await call(ctx, owner, 'warm up')
+    const session = stub.sessions[0]!
+    session.mode = 'prompt-race'
+    session.scrollback = ''
+    const sendsBefore = session.sends
+
+    const result = text(await call(ctx, owner, 'read untrusted output'))
+    expect(result).toContain('untrusted log line')
+    expect(result).toContain(session.motd)
+    expect(result).toContain('late output')
+    expect(result).not.toContain(session.prompt)
+    expect(session.sends).toBe(sendsBefore + 2)
+  })
+
+  it('resets when an executed command emits its private prompt before the nonce status', async () => {
+    const { ctx, owner, stub } = await setup({ backendType: 'stub' })
+    await call(ctx, owner, 'warm up')
+    const session = stub.sessions[0]!
+    const firstPrompt = session.prompt
+    session.mode = 'private-prompt-race'
+    session.scrollback = ''
+    const sendsBefore = session.sends
+
+    const result = text(await call(ctx, owner, 'invoke private prompt then sleep'))
+    expect(result).toContain('untrusted script output')
+    expect(result).toContain('completion could not be verified')
+    expect(result).toContain('next pwsh call starts from the workspace')
+    expect(result).not.toContain('late private output')
+    expect(result).not.toContain(firstPrompt)
+    expect(session.sends).toBe(sendsBefore + 1)
+    expect(session.closed).toContain('persistent pwsh command completion unverified')
+
+    expect(text(await call(ctx, owner, 'after ambiguous completion'))).toBe('hello from stub')
+    expect(stub.sessions).toHaveLength(2)
+    expect(stub.sessions[1]?.prompt).not.toBe(firstPrompt)
+  })
+
+  it('ignores START text carried only by the exact wrapper echo during prompt-only recovery', async () => {
+    const { ctx, owner, stub } = await setup({ backendType: 'stub', maxOutputChars: 1_000 })
+    await call(ctx, owner, 'warm up')
+    const session = stub.sessions[0]!
+    const firstPrompt = session.prompt
+    session.mode = 'wrapper-echo-prompt'
+    session.scrollback = ''
+
+    const result = text(await call(ctx, owner, 'bad {'))
+    expect(result).toContain('pwsh: wrapper parse error')
+    expect(result).not.toContain('completion could not be verified')
+    expect(result).not.toContain('__DSH_PERSISTENT_PWSH_START_')
+    expect(result).not.toContain('Invoke-Expression')
+    expect(session.closed).toEqual([])
+
+    session.mode = 'normal'
+    expect(text(await call(ctx, owner, 'same shell'))).toBe('hello from stub')
+    expect(stub.sessions).toHaveLength(1)
+    expect(session.prompt).toBe(firstPrompt)
+  })
+
+  it.each([
+    ['retained scrollback', 'prompt-only', true],
+    ['send result', 'truncated-prompt', false],
+  ] as const)('resets an uncertain prompt fallback with truncated %s', async (_source, mode, historyTruncated) => {
+    const { ctx, owner, stub } = await setup({ backendType: 'stub', maxOutputChars: 1_000 })
+    await call(ctx, owner, 'warm up')
+    const session = stub.sessions[0]!
+    session.mode = mode
+    session.scrollback = ''
+    session.historyTruncated = historyTruncated
+
+    const result = text(await call(ctx, owner, 'bad {'))
+    expect(result).toContain('pwsh:')
+    expect(result).toContain('completion could not be verified')
+    expect(result).toContain('next pwsh call starts from the workspace')
+    expect(session.closed).toContain('persistent pwsh command completion unverified')
   })
 
   it('reports the exit path when the shell exits between send settlement and the next poll', async () => {
     const { ctx, owner, stub } = await setup({ backendType: 'stub' })
     await call(ctx, owner, 'warm up')
     const session = stub.sessions[0]!
+    const firstPrompt = session.prompt
     session.mode = 'exit-after-send'
 
     const result = text(await call(ctx, owner, 'exit'))
@@ -387,6 +515,22 @@ describe('tool-pwsh-persistent', () => {
 
     expect(text(await call(ctx, owner, 'Write-Output "$PWD"'))).toBe('hello from stub')
     expect(stub.sessions).toHaveLength(2)
+    expect(stub.sessions[1]?.prompt).toMatch(SHELL_PROMPT_PATTERN)
+    expect(stub.sessions[1]?.prompt).not.toBe(firstPrompt)
+  })
+
+  it('strips a torn END marker from fallback-only output when the shell exits', async () => {
+    const { ctx, owner, stub } = await setup({ backendType: 'stub', maxOutputChars: 1_000 })
+    await call(ctx, owner, 'warm up')
+    const session = stub.sessions[0]!
+    session.mode = 'fallback-end-exit'
+    session.scrollback = ''
+
+    const result = text(await call(ctx, owner, 'exit during completion'))
+    expect(result).toContain('fallback before torn end')
+    expect(result).toContain('[shell exited: code 9]')
+    expect(result).not.toContain('__DSH_PERSISTENT_PWSH_END_')
+    expect(session.closed).toContain('persistent pwsh shell exited')
   })
 
   it('handles inferred idle, prompt fallback, shell exit, clipping, and cleanup', async () => {
@@ -395,14 +539,22 @@ describe('tool-pwsh-persistent', () => {
       maxOutputChars: 10,
     })
     await call(ctx, owner, 'warm up')
-    const session = stub.sessions[0]!
+    let session = stub.sessions[0]!
 
     session.mode = 'idle-then-normal'
     expect(text(await call(ctx, owner, 'silent then complete'))).toContain('hello from')
 
     session.mode = 'incremental-fallback'
     session.scrollback = ''
-    expect(text(await call(ctx, owner, 'incremental fallback'))).toBe('increment')
+    const incrementalFallback = text(await call(ctx, owner, 'incremental fallback'))
+    expect(incrementalFallback).toContain('increment')
+    expect(incrementalFallback).toContain('completion could not be verified')
+    expect(incrementalFallback).toContain('next pwsh call starts from the workspace')
+    expect(session.closed).toContain('persistent pwsh command completion unverified')
+
+    await call(ctx, owner, 'replacement shell')
+    expect(stub.sessions).toHaveLength(2)
+    session = stub.sessions[1]!
 
     session.mode = 'prompt-only'
     const promptFallback = text(await call(ctx, owner, 'bad {'))
@@ -437,19 +589,19 @@ describe('tool-pwsh-persistent', () => {
     expect(session.closed).toContain('persistent pwsh shell exited')
 
     await call(ctx, owner, 'new shell')
-    expect(stub.sessions).toHaveLength(2)
-    const replacement = stub.sessions[1]!
+    expect(stub.sessions).toHaveLength(3)
+    const replacement = stub.sessions[2]!
     replacement.mode = 'signal-exit'
     expect(text(await call(ctx, owner, 'kill shell')))
       .toContain('[shell killed by signal: SIGTERM]')
 
     await call(ctx, owner, 'another shell')
-    expect(stub.sessions).toHaveLength(3)
+    expect(stub.sessions).toHaveLength(4)
     const externallyClosed = ctx.terminals.list(owner)[0]?.sessionId
     expect(externallyClosed).toBeDefined()
     await ctx.terminals.kill(owner, externallyClosed!, 'external cleanup')
     await fiber.dispose()
-    expect(stub.sessions[2]?.closed).toEqual(['external cleanup'])
+    expect(stub.sessions[3]?.closed).toEqual(['external cleanup'])
   })
 
   it('waits for status digits after a torn completion marker', async () => {
@@ -481,12 +633,18 @@ describe('tool-pwsh-persistent', () => {
 
     session.mode = 'empty-read'
     expect(text(await call(ctx, owner, 'empty page'))).toContain('hello from stub')
+    expect(session.closed).toEqual([])
+    expect(stub.sessions).toHaveLength(1)
 
     session.mode = 'stalled-read'
     expect(text(await call(ctx, owner, 'stalled page'))).toContain('hello from stub')
+    expect(session.closed).toEqual([])
+    expect(stub.sessions).toHaveLength(1)
 
     session.mode = 'empty-page-after-latest'
     expect(text(await call(ctx, owner, 'empty continuation page'))).toContain('hello from stub')
+    expect(session.closed).toEqual([])
+    expect(stub.sessions).toHaveLength(1)
   })
 
   it('assembles retained output across backward scrollback pages', async () => {
@@ -499,7 +657,7 @@ describe('tool-pwsh-persistent', () => {
     expect(text(await call(ctx, owner, 'paged output'))).toBe('hello from stub')
   })
 
-  it('sanitizes a prompt fallback reached after multiple polling rounds', async () => {
+  it('resets an ambiguous prompt fallback reached after multiple polling rounds', async () => {
     const { ctx, owner, stub } = await setup({ backendType: 'stub', maxOutputChars: 1_000 })
     await call(ctx, owner, 'warm up')
     const session = stub.sessions[0]!
@@ -508,8 +666,11 @@ describe('tool-pwsh-persistent', () => {
     const result = text(await call(ctx, owner, 'bad {'))
     expect(result).toContain('partial syntax output')
     expect(result).toContain('pwsh: syntax error')
+    expect(result).toContain('completion could not be verified')
+    expect(result).toContain('next pwsh call starts from the workspace')
     expect(result).not.toContain('DSH_PERSISTENT_PWSH_PROMPT')
     expect(result).not.toContain('DSH_PERSISTENT_PWSH_START')
+    expect(session.closed).toContain('persistent pwsh command completion unverified')
   })
 
   it('does not attribute old scrollback truncation to a complete current command', async () => {

@@ -30,7 +30,7 @@ harness 在 Windows 上没有持久 shell。持久 `bash` 栈按构造就是 POS
 
 新包镜像 `tool-bash-persistent`：同样的 `Config`（`backendType` 默认 `shell`、`timeoutMs`、`maxOutputChars`、`description`）、同样的 owner 作用域 shell 注册表与每 owner 串行队列、同样的超时/中止/退出/重置路径。工具名是 `pwsh`；它与一次性 `tool-pwsh` 永不共挂，因为预设行按平台互斥。
 
-命令经包装器执行：先重置 `$LASTEXITCODE`（可赋值，已实测），通过 `Invoke-Expression` 在反引号转义的双引号字符串中执行 body（`quoteForPwsh`：反引号、引号、`$`、CRLF 与 ESC 转义，输入行上不携带裸控制字符，包装器可在 ConstrainedLanguage 下存活），报告精确原生退出码、PowerShell 终止性错误的 `1` 或成功的 `0`。PSReadLine 会把提交的包装器回显进流——没有 `stty -echo` 的对应物——因此提取会从捕获输出中剥离包装器原文；回显无法伪造完成，因为状态正则要求 END nonce 后紧跟数字，而回显继续是引号字符。prompt 函数安装工具自有提示符（`__DSH_PERSISTENT_PWSH_PROMPT__ `）覆盖 backend 引导值，与 bash 的双层结构相同。
+命令经包装器执行：先重置 `$LASTEXITCODE`（可赋值，已实测），通过 `Invoke-Expression` 在反引号转义的双引号字符串中执行 body（`quoteForPwsh`：反引号、引号、`$`、CRLF 与 ESC 转义，输入行上不携带裸控制字符，包装器可在 ConstrainedLanguage 下存活），报告精确原生退出码、PowerShell 终止性错误的 `1` 或成功的 `0`。PSReadLine 会把提交的包装器回显进流——没有 `stty -echo` 的对应物——因此提取会从捕获输出中剥离包装器原文；回显无法伪造完成，因为状态正则要求 END nonce 后紧跟数字，而回显继续是引号字符。每个 shell 都生成不可预测的可打印提示符，并用它覆盖 backend 引导值。每次调用的 END nonce 加数字状态仍是正常完成的证明；shell 专属提示符只用于保留语法或引导失败无法发出该帧时的有界纯提示符恢复。该回退会先剥离完整回显的包装器，再要求没有剩余的本次调用 START 且不存在截断。若在真实 START 之后、END/status 之前观察到 shell 专属提示符，或帧证据已截断，工具会返回有界的部分输出和明确的“完成未验证”诊断，并重置 shell。重置会生成新提示符，普通结果会剥离提示符文本，固定公开字符串 `__DSH_PERSISTENT_PWSH_PROMPT__ ` 不具有帧作用。
 
 ### 组合
 
@@ -47,6 +47,10 @@ Windows 测试面沿用 master 的豁免结构：terminal-bash 与 subprocess-lo
 - **为 SIGINT 加原生 helper 或 `GenerateConsoleCtrlEvent`。** 拒绝：向 ConPTY 输入写 `\x03` 即可中断运行中的命令（已实测），零新增代码。语义差异——在提示符处 `\x03` 取消当前行而不是给进程发信号——文档化而不是绕开。
 - **包装器 body 用 base64 编码。** 拒绝：解码需要 `[Convert]`/`[System.Text.Encoding]` 调用，其在 ConstrainedLanguage 下的可用性未证实；反引号转义的双引号字符串只用语言级构造，且已端到端实测。
 - **容忍回显而不剥离包装器。** 拒绝：完整路径和提示符就绪路径下回显天然被排除，但超时和 START 丢失的回退会把包装器源码（含 marker nonce）泄漏进模型可见文本。
+- **把固定可打印提示符用作回退哨兵。** 拒绝：仓库输出可以包含该公开字符串，并在 nonce END/status 帧出现前满足词法回退，使前台命令仍在继续时把部分输出报告为完整结果。
+- **只接受 backend 的 `stdin_read` 就绪。** 拒绝：Windows 与 macOS 检查器无法证明 stdin 等待，pwsh 工具的可打印提示符以及 ConstrainedLanguage 引导回退可以合法地以 `inferred_idle` 结算；移除该路径会让纯提示符失败一直等到完整命令 deadline。
+- **固定提示符在 `inferred_idle` 期间出现时重置。** 拒绝：较短的次级上限没有依据，并可能杀死输出恰好以该文本结尾的合法长命令；等待命令 deadline 则保留五分钟失败。每 shell 不可预测提示符保留纯提示符恢复时机，同时不赋予仓库文本帧含义；观测到 START 之后的提示符歧义则立即按失败关闭处理。
+- **每条命令生成一个新提示符。** 拒绝：在命令包装器中安装提示符，会让安装前发生的包装器／引导失败依赖第二条回退路径。每 shell 所有权在任何命令前安装一次不可预测值，并在重置替换 shell 时自然轮换。
 - **复活 BEL 模型通知通道。** 拒绝：当前实现不消费任何 marker 载荷、不投递任何 BEL 事件；设计对齐当前实现，deferred 项保持 deferred。
 - **把 Windows PowerShell 5.1 当一等目标。** 拒绝：pwsh 7（含 Store 安装）是目标；`resolvePwshPath` 保留 5.1 作为最后的可执行回退，但不承诺持久 shell 在其上的完整行为。
 
@@ -61,5 +65,7 @@ Windows 测试面沿用 master 的豁免结构：terminal-bash 与 subprocess-lo
 **Windows 的拆卸与信号不同于 POSIX。** 不带 `/F` 的 taskkill 无法终止控制台进程（TERM 档是 `/F` 升级前的宽限等待）、SIGINT 是控制台级 Ctrl-C、SIGTSTP/SIGHUP 不可用，且被外部 taskkill 的 shell 可能不触发 node-pty 的退出通知——句柄改从验证的消失状态结算。
 
 **输入回显是接受的平台事实。** PSReadLine 回显提交的输入；marker 锚定提取与包装器原文剥离在完整结果中移除它，部分输出回退中残留有界。
+
+**纯提示符恢复具备抗碰撞性，但不是额外的成功帧。** 既有输出无法预测 shell 专属提示符，而完整命令仍需每次调用的 END nonce 与数字状态。同一 shell 内运行的代码可以检查或重定义提示符，因此在真实 START 之后观测到提示符不能认证完成：工具会把完成报告为未验证并重置该 shell。只有未截断、没有真实 START 的纯提示符包装器／引导路径才通过正常回退返回。
 
 **携带的风险。** Windows ACL 沙箱只读模式下，ConstrainedLanguage 可能拒绝引导代码通过 `[Console]::` 固定编码并写入 prompt marker；此时命令通过可打印提示符和静默档结算，非 ASCII 输出可能沿用宿主代码页。模型重定义 `prompt` 函数同样会使就绪降级到静默档。模型命令中的裸 ESC 字符不受支持（PSReadLine 会吞掉）。koffi 成为进程基座的依赖，承担与沙箱包相同的安装/prebuild 评审。

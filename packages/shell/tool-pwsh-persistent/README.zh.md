@@ -33,11 +33,11 @@
 
 #### 模型看到什么
 
-命令共享每个 Agent 的一个 shell，因此 cwd、`$env:` 变量、函数和后台任务跨调用保留。结果排除私有完成标记、shell 提示符与回显的输入行（PSReadLine 会把提交的输入渲染回输出流；marker 锚定提取与包装器原文剥离将其移除）。非零包装命令追加 `[exit code: N]` —— 命令运行原生程序时是精确的原生退出码，PowerShell 终止性错误为 `1`。shell 在报告状态前退出的，改为追加 `[shell exited: code N]`、`[shell killed by signal: SIG]` 或 `[shell exited]`（backend 两者都没有时；Windows 强杀按无 signal 的 exit 1 报告），然后重置并告知模型下一次调用从全新 shell 开始。长输出保留最早的前缀并附裁剪提示；若 PTY 已丢弃该前缀，结果会明确说明。超时返回有界的部分输出、关闭不确定的 shell 并报告重置。
+命令共享每个 Agent 的一个 shell，因此 cwd、`$env:` 变量、函数和后台任务跨调用保留。每个新 shell 都生成不可预测的可打印提示符：每次调用的随机 END/status 帧证明正常完成，只有该 shell 专属的提示符才能结算仅有提示符的语法／引导回退。接受该回退前，工具会剥离完整回显的包装器；剩余证据不得包含本次调用的真实 START，且保留视图和增量视图都不能已截断。若 shell 专属提示符出现在真实 START 之后、END/status 之前，或帧证据已截断，结果会包含有界的部分输出与明确的“完成未验证”提示，重置 shell，并说明下一次调用从全新 shell 开始。字符串 `__DSH_PERSISTENT_PWSH_PROMPT__ ` 不具有帧含义，仍是普通命令输出。结果排除私有完成标记、shell 自身的提示符与回显的输入行（PSReadLine 会把提交的输入渲染回输出流；marker 锚定提取与包装器原文剥离将其移除）。非零包装命令追加 `[exit code: N]` —— 命令运行原生程序时是精确的原生退出码，PowerShell 终止性错误为 `1`。shell 在报告状态前退出的，改为追加 `[shell exited: code N]`、`[shell killed by signal: SIG]` 或 `[shell exited]`（backend 两者都没有时；Windows 强杀按无 signal 的 exit 1 报告），然后重置并告知模型下一次调用从全新 shell 开始。长输出保留最早的前缀并附裁剪提示；若 PTY 已丢弃该前缀，结果会明确说明。超时返回有界的部分输出、关闭不确定的 shell 并报告重置。
 
 #### Token 影响
 
-数据相关。`maxOutputChars` 限制保留的命令输出；固定裁剪、前缀丢失、状态、超时与重置诊断可能扩展结果。
+数据相关。`maxOutputChars` 限制保留的命令输出；固定裁剪、前缀丢失、状态、超时、完成未验证与重置诊断可能扩展结果。
 
 #### KV Cache 影响
 
