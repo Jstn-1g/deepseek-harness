@@ -59,7 +59,7 @@
 
 每次分发都使用随适配器世代捕获的确切模型模态。支持图片的适配器把持久图片引用投影为路由专用请求版本。纯文本路由则收到确定性的附件占位文本，其中也包括嵌套工具结果图片，追加式会话历史不会改变。`offloadRequestImagesWithPolicy()` 提供确定性的从旧到新图片移除，支持按原始字节或 base64 计数，也支持图片数量或字节量步长；适配器提供确切派生版本的字节长度。
 
-流式输出是原始分片协议（`block-start`、`text-delta`、`reasoning-delta`、`tool-call-delta`、`block-end`、`usage`、`finish`）。每个适配器结果都以一个终止 `finish` 到达消费方；运行故障使用 `error` 或 `aborted` 作为结束原因，而不会跨流 API 抛出。`BlockAssembler` 是将分片组装为块／消息的唯一共享实现。成功的 `finish` 可以携带 `ReplayEnvelope`——不透明的响应级回放元数据，加上与发射块序列对齐的可选逐块条目。组装对内容与元数据只做一次保留/丢弃决定：`max-tokens` 结束会丢弃可能被截断的工具调用，数据在每个被丢弃的位置同步失去对应条目，因此存储的元数据始终描述存储的内容。
+流式输出是原始分片协议（`block-start`、`text-delta`、`reasoning-delta`、`tool-call-delta`、`block-end`、`usage`、`finish`）。每个适配器结果都以一个终止 `finish` 到达消费方；运行故障使用 `error` 或 `aborted` 作为结束原因，而不会跨流 API 抛出。`BlockAssembler` 是将分片组装为块／消息的唯一共享实现。对于只有增量分片的工具调用，它会保留最新的非空 id 和名称。如果始终没有收到可用 id，它会把块索引与调用方提供的稳定命名空间或惰性创建的 UUID 组合起来，并避开每个非空兄弟 id。Agent loop 会提供 `modelStepCallIdNamespace(turn, step)`：它由持久化的 1-based 坐标派生为固定宽度的 32 位十六进制命名空间；因此无密钥回放与 token-meter 重建都能复现与存活执行完全相同的 id，而同一会话中不同的已保留步骤不会复用只基于索引的身份。保留调用中的重复非空兄弟 id 会在分发前经由常规的 `MALFORMED_RESPONSE` 请求错误边界被拒绝。显式 `block-end` 仍具有权威性，因此会关闭块的适配器必须自行发射可持久化的非空工具调用 id。成功的 `finish` 可以携带 `ReplayEnvelope`——不透明的响应级回放元数据，加上与发射块序列对齐的可选逐块条目。组装对内容与元数据只做一次保留/丢弃决定：`max-tokens` 结束会在身份校验前丢弃可能被截断的工具调用，因此不可用的已丢弃调用不会污染安全文本；数据在每个被丢弃的位置同步失去对应条目，所以存储的元数据始终描述存储的内容。
 
 ### 调用配置（`call-config.ts`）
 

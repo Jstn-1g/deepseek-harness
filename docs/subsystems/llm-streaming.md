@@ -290,7 +290,21 @@ interface TokenUsage {
 
 `BlockAssembler` ([`packages/llm/llm/src/assembler.ts`](../../packages/llm/llm/src/assembler.ts)) is the single shared implementation that folds a `StreamChunk` stream back into `ContentBlock`s, usage, finish reason, and replay state. The loop logs the raw chunks while feeding the same chunks through an assembler, then stores the assembled assistant content with the provider and model that produced it. A consumer that needs the assembled result without re-implementing the fold uses this.
 
+For a delta-only tool call, the assembler retains the latest non-empty id and name. When no usable id arrives, it combines the block index with either a supplied stable namespace or a lazily created UUID and probes past all non-empty sibling ids. Direct consumers get the UUID default. The agent loop instead supplies `modelStepCallIdNamespace(turn, step)`, whose fixed-width 32-hex value comes from the durable 1-based session coordinates; token-meter and keyless replay use the same helper, so reassembling the same raw chunks reproduces the live id. That namespace is unique between retained steps inside one session, not a global provider-id registry; collision probing still prevents a provider-issued sibling from claiming the same final id. Duplicate non-empty sibling ids among retained calls are rejected through the `MALFORMED_RESPONSE` request-error path before dispatch. A `max-tokens` finish drops potentially truncated calls before identity validation, so they cannot discard safe text. An explicit `block-end` remains authoritative, so an adapter that closes a block owns its durable identity.
+
 One keep/drop decision covers content and metadata together: a `max-tokens` finish drops every tool call because a truncated call is unsafe to execute, and the same decision prunes the replay envelope's per-block entry at each dropped position. `blocks()` and `replayState` therefore cannot disagree, whatever assembly removes.
+
+```ts
+/**
+ * Build the deterministic 32-hex namespace used to reassemble one durable
+ * agent model step without changing synthesized tool-call ids.
+ * @param turn - positive safe-integer turn number from the session event.
+ * @param step - positive safe-integer step number from the session event.
+ * @returns the fixed-width turn/step namespace; separate sessions may reuse it because their histories are isolated.
+ * @throws RangeError when either coordinate is not a positive safe integer.
+ */
+declare function modelStepCallIdNamespace(turn: number, step: number): string;
+```
 
 ```ts public-api
 /**
@@ -303,9 +317,23 @@ One keep/drop decision covers content and metadata together: a `max-tokens` fini
  *
  * Tolerant of delta-only protocols (no block-start/end); deltas arriving for
  * an index already closed by `block-end` are ignored (malformed stream) so a
- * misbehaving adapter cannot grow memory or corrupt a completed block.
+ * misbehaving adapter cannot grow memory or corrupt a completed block. For a
+ * delta-only tool call, the last non-empty id and name win; a missing id uses
+ * the supplied replay-stable namespace or a lazily created UUID fallback and
+ * cannot collide with a sibling provider id. The agent loop supplies the same
+ * fixed-width turn/step namespace when persisted chunks are reassembled.
+ * Duplicate non-empty sibling ids among retained calls make
+ * assembly fail with `MALFORMED_RESPONSE`; calls dropped after a `max-tokens`
+ * finish cannot poison otherwise safe text. An explicit `block-end` remains
+ * authoritative.
  */
 declare class BlockAssembler {
+  /**
+   * @param synthesizedCallIdNamespace - optional stable namespace for fallback
+   *   tool-call ids. Reassemblers of the same raw chunks supply the same value;
+   *   when omitted, the first missing id lazily creates a fresh UUID namespace.
+   */
+  constructor(synthesizedCallIdNamespace?: string);
   /**
    * Feed one chunk into the assembly state.
    * @param chunk - the next raw chunk, in stream order.

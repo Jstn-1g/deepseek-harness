@@ -1,12 +1,13 @@
-import { describe, expect, expectTypeOf, it } from 'vitest'
+import { describe, expect, expectTypeOf, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
-import { createUserMessage, CallId, createMessage } from '@deepseek-ai/dsh-llm'
+import { createAssistantMessage, createUserMessage, CallId, createMessage } from '@deepseek-ai/dsh-llm'
 import type { ContentBlock, Message, TokenUsage } from '@deepseek-ai/dsh-llm'
 import SessionStore, { Session, SessionId, canonicalHeader } from '@deepseek-ai/dsh-session'
 import type { EpochHeader, SessionEvent } from '@deepseek-ai/dsh-session'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import TokenMeter from '@deepseek-ai/dsh-token-meter'
 import type { TokenMeasurement, TokenMeterConfig } from '@deepseek-ai/dsh-token-meter'
+import { estimateContent, estimateHeader, ROLE_OVERHEAD } from '../src/estimate.ts'
 
 function header(model: string, extras: Omit<EpochHeader, 'config'> = {}): EpochHeader {
   return canonicalHeader({ config: { provider: 'mock', model }, ...extras })
@@ -440,6 +441,57 @@ describe('replay anchors and surface folds', () => {
     expect(measurement.nodes).toEqual([{ seq: assistant.seq, tokens: 0 }])
     expect(measurement.surfaceTokens).toBe(0)
     expectSurfaceTotal(measurement)
+  })
+
+  it('reassembles persisted missing-id chunks with the agent model-step namespace', () => {
+    const session = Session.create(SessionId('replayed-missing-call-id'))
+    const requestHeader = header('deepseek-v4-flash')
+    session.append('step/start', { turn: 1, step: 1 })
+    appendHeader(session, requestHeader)
+    const sourceEventSeqs = [
+      session.append('assistant/chunk', {
+        turn: 1,
+        step: 1,
+        chunk: {
+          type: 'tool-call-delta',
+          index: 0,
+          id: CallId(''),
+          name: 'missing',
+          argumentsDelta: '{}',
+        },
+      }).seq,
+      session.append('assistant/chunk', {
+        turn: 1,
+        step: 1,
+        chunk: { type: 'finish', reason: { kind: 'tool-calls' } },
+      }).seq,
+    ]
+    session.append('assistant/message', {
+      turn: 1,
+      step: 1,
+      message: createAssistantMessage({
+        content: [{ type: 'text', text: 'durable answer' }],
+        source: { provider: 'mock', model: 'deepseek-v4-flash' },
+      }),
+      usage: { inputTokens: 0, outputTokens: 0 },
+    }, { surfaceOp: 'append', sourceEventSeqs })
+    session.append('step/end', { turn: 1, step: 1 })
+    const randomUuid = vi.spyOn(globalThis.crypto, 'randomUUID')
+    try {
+      const measurement = meter().measure(session)
+      expect(randomUuid).not.toHaveBeenCalled()
+      expect(measurement.baseline).toEqual({
+        kind: 'estimated',
+        tokens: estimateHeader(requestHeader) + ROLE_OVERHEAD + estimateContent([{
+          type: 'tool-call',
+          id: CallId('call_00000000000000010000000000000001_0'),
+          name: 'missing',
+          arguments: '{}',
+        }]),
+      })
+    } finally {
+      randomUuid.mockRestore()
+    }
   })
 })
 

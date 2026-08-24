@@ -1,5 +1,5 @@
-import { describe, expect, it } from 'vitest'
-import { BlockAssembler, CallId, type StreamChunk } from '@deepseek-ai/dsh-llm'
+import { describe, expect, it, vi } from 'vitest'
+import { BlockAssembler, CallId, modelStepCallIdNamespace, type StreamChunk } from '@deepseek-ai/dsh-llm'
 
 describe('BlockAssembler', () => {
   it('assembles interleaved text, reasoning, and tool-call deltas', () => {
@@ -100,14 +100,121 @@ describe('BlockAssembler', () => {
     expect(assembler.blocks()).toEqual([{ type: 'tool-call', id: CallId('c1'), name: 'echo', arguments: '{}' }])
   })
 
-  it('assembles tool-call with generated id fallback when no id provided', () => {
+  it('preserves a non-empty tool-call id across empty continuation deltas', () => {
     const assembler = new BlockAssembler()
-    assembler.push({ type: 'tool-call-delta', index: 0, argumentsDelta: '{}' } as StreamChunk)
-    // No id and no name provided — uses fallback id `call-{index}` and empty name
-    const blocks = assembler.blocks()
-    expect(blocks).toEqual([
-      { type: 'tool-call', id: CallId('call-0'), name: '', arguments: '{}' },
+    assembler.push({ type: 'tool-call-delta', index: 0, id: CallId('call-real'), name: 'echo', argumentsDelta: '{' })
+    assembler.push({ type: 'tool-call-delta', index: 0, id: CallId(''), argumentsDelta: '}' })
+    expect(assembler.blocks()).toEqual([
+      { type: 'tool-call', id: CallId('call-real'), name: 'echo', arguments: '{}' },
     ])
+  })
+
+  it('assembles tool-call with generated id fallback when the streamed id is empty', () => {
+    const randomUuid = vi.spyOn(globalThis.crypto, 'randomUUID')
+      .mockReturnValue('00000000-0000-4000-8000-000000000001')
+    try {
+      const assembler = new BlockAssembler()
+      assembler.push({ type: 'tool-call-delta', index: 0, id: CallId(''), argumentsDelta: '{}' })
+      const blocks = assembler.blocks()
+      expect(blocks).toEqual([{
+        type: 'tool-call',
+        id: CallId('call_00000000000040008000000000000001_0'),
+        name: '',
+        arguments: '{}',
+      }])
+      expect(assembler.blocks()).toEqual(blocks)
+    } finally {
+      randomUuid.mockRestore()
+    }
+  })
+
+  it('reuses a durable model-step namespace when the same raw chunks are reassembled', () => {
+    const randomUuid = vi.spyOn(globalThis.crypto, 'randomUUID')
+    try {
+      const namespace = modelStepCallIdNamespace(1, 2)
+      const assemble = (): ReturnType<BlockAssembler['blocks']> => {
+        const assembler = new BlockAssembler(namespace)
+        assembler.push({ type: 'tool-call-delta', index: 0, id: CallId(''), name: 'echo', argumentsDelta: '{}' })
+        return assembler.blocks()
+      }
+
+      expect(namespace).toBe('00000000000000010000000000000002')
+      expect(assemble()).toEqual([{
+        type: 'tool-call',
+        id: CallId('call_00000000000000010000000000000002_0'),
+        name: 'echo',
+        arguments: '{}',
+      }])
+      expect(assemble()).toEqual(assemble())
+      expect(randomUuid).not.toHaveBeenCalled()
+    } finally {
+      randomUuid.mockRestore()
+    }
+  })
+
+  it.each([0, -1, 1.5, Number.MAX_SAFE_INTEGER + 1])(
+    'rejects invalid durable model-step namespace coordinate %s',
+    (coordinate) => {
+      expect(() => modelStepCallIdNamespace(coordinate, 1)).toThrow('turn must be a positive safe integer')
+      expect(() => modelStepCallIdNamespace(1, coordinate)).toThrow('step must be a positive safe integer')
+    },
+  )
+
+  it('probes past a sibling provider id that matches a synthesized base', () => {
+    const randomUuid = vi.spyOn(globalThis.crypto, 'randomUUID')
+      .mockReturnValue('00000000-0000-4000-8000-000000000002')
+    try {
+      const assembler = new BlockAssembler()
+      assembler.push({ type: 'tool-call-delta', index: 0, id: CallId(''), name: 'missing-id', argumentsDelta: '{}' })
+      assembler.push({
+        type: 'tool-call-delta',
+        index: 1,
+        id: CallId('call_00000000000040008000000000000002_0'),
+        name: 'provider-id',
+        argumentsDelta: '{}',
+      })
+      expect(assembler.blocks()).toEqual([
+        {
+          type: 'tool-call',
+          id: CallId('call_00000000000040008000000000000002_0_1'),
+          name: 'missing-id',
+          arguments: '{}',
+        },
+        {
+          type: 'tool-call',
+          id: CallId('call_00000000000040008000000000000002_0'),
+          name: 'provider-id',
+          arguments: '{}',
+        },
+      ])
+    } finally {
+      randomUuid.mockRestore()
+    }
+  })
+
+  it('rejects duplicate non-empty ids across delta-only sibling calls', () => {
+    const assembler = new BlockAssembler()
+    assembler.push({ type: 'tool-call-delta', index: 0, id: CallId('duplicate'), argumentsDelta: '{}' })
+    assembler.push({ type: 'tool-call-delta', index: 1, id: CallId('duplicate'), argumentsDelta: '{}' })
+    expect(() => assembler.blocks()).toThrow(expect.objectContaining({ code: 'MALFORMED_RESPONSE' }))
+  })
+
+  it('drops truncated duplicate-id calls without discarding safe text', () => {
+    const assembler = new BlockAssembler()
+    assembler.push({ type: 'block-end', index: 0, block: { type: 'text', text: 'safe prefix' } })
+    assembler.push({
+      type: 'block-end',
+      index: 1,
+      block: { type: 'tool-call', id: CallId('duplicate'), name: 'one', arguments: '{' },
+    })
+    assembler.push({
+      type: 'block-end',
+      index: 2,
+      block: { type: 'tool-call', id: CallId('duplicate'), name: 'two', arguments: '{' },
+    })
+    assembler.push({ type: 'finish', reason: { kind: 'max-tokens' } })
+
+    expect(assembler.blocks()).toEqual([{ type: 'text', text: 'safe prefix' }])
   })
 
   it('exposes usage via the getter when a usage chunk was received', () => {

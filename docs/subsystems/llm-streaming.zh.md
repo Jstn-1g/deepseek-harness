@@ -296,7 +296,21 @@ interface TokenUsage {
 
 `BlockAssembler`（[`packages/llm/llm/src/assembler.ts`](../../packages/llm/llm/src/assembler.ts)）是唯一的共享实现，负责把 `StreamChunk` 流折叠回 `ContentBlock`、usage、结束原因与回放状态。循环在记录原始分片的同时，把同一批分片送入 assembler，再将组装后的 assistant 内容连同生成它的提供方和模型一起存储。需要组装结果、又不想重新实现 fold 的消费方使用它。
 
+对于只有增量分片的工具调用，组装器会保留最新的非空 id 和名称。没有收到可用 id 时，它会把块索引与提供的稳定命名空间或惰性创建的 UUID 组合起来，并避开所有非空兄弟 id。直接消费方使用默认 UUID。Agent loop 则提供 `modelStepCallIdNamespace(turn, step)`；其固定宽度的 32 位十六进制值来自持久化的 1-based 会话坐标，token-meter 与无密钥回放使用同一个 helper，因此重新组装相同原始分片时会复现存活执行的 id。该命名空间在同一会话的不同已保留步骤之间唯一，并不是全局提供方 id 注册表；冲突探测仍会阻止提供方发出的兄弟 id 占用同一个最终值。保留调用中的重复非空兄弟 id 会在分发前经由 `MALFORMED_RESPONSE` 请求错误路径被拒绝。`max-tokens` 结束会在身份校验前丢弃可能已截断的调用，因此它们不会导致安全文本被丢弃。显式 `block-end` 仍具有权威性，所以关闭块的适配器负责保证其持久身份有效。
+
 内容与元数据共用同一次保留/丢弃决定：`max-tokens` 结束会丢弃每个工具调用，因为被截断的调用不能安全执行，而同一决定会在每个被丢弃的位置裁剪回放数据的逐块条目。无论组装移除什么，`blocks()` 与 `replayState` 都不可能不一致。
+
+```ts
+/**
+ * Build the deterministic 32-hex namespace used to reassemble one durable
+ * agent model step without changing synthesized tool-call ids.
+ * @param turn - positive safe-integer turn number from the session event.
+ * @param step - positive safe-integer step number from the session event.
+ * @returns the fixed-width turn/step namespace; separate sessions may reuse it because their histories are isolated.
+ * @throws RangeError when either coordinate is not a positive safe integer.
+ */
+declare function modelStepCallIdNamespace(turn: number, step: number): string;
+```
 
 ```ts public-api
 /**
@@ -309,9 +323,23 @@ interface TokenUsage {
  *
  * Tolerant of delta-only protocols (no block-start/end); deltas arriving for
  * an index already closed by `block-end` are ignored (malformed stream) so a
- * misbehaving adapter cannot grow memory or corrupt a completed block.
+ * misbehaving adapter cannot grow memory or corrupt a completed block. For a
+ * delta-only tool call, the last non-empty id and name win; a missing id uses
+ * the supplied replay-stable namespace or a lazily created UUID fallback and
+ * cannot collide with a sibling provider id. The agent loop supplies the same
+ * fixed-width turn/step namespace when persisted chunks are reassembled.
+ * Duplicate non-empty sibling ids among retained calls make
+ * assembly fail with `MALFORMED_RESPONSE`; calls dropped after a `max-tokens`
+ * finish cannot poison otherwise safe text. An explicit `block-end` remains
+ * authoritative.
  */
 declare class BlockAssembler {
+  /**
+   * @param synthesizedCallIdNamespace - optional stable namespace for fallback
+   *   tool-call ids. Reassemblers of the same raw chunks supply the same value;
+   *   when omitted, the first missing id lazily creates a fresh UUID namespace.
+   */
+  constructor(synthesizedCallIdNamespace?: string);
   /**
    * Feed one chunk into the assembly state.
    * @param chunk - the next raw chunk, in stream order.

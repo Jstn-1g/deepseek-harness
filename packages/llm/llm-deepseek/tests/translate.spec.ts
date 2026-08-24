@@ -123,6 +123,51 @@ describe('translate: tool calls', () => {
     ])
   })
 
+  it('preserves established identity across empty and null continuation fields', async () => {
+    const chunks = await collect(translate(feed(
+      firstChunk,
+      {
+        choices: [{
+          delta: {
+            tool_calls: [{
+              index: 0,
+              id: 'call_real',
+              type: 'function',
+              function: { name: 'search', arguments: '{"query":' },
+            }],
+          },
+        }],
+      },
+      {
+        choices: [{
+          delta: {
+            tool_calls: [{ index: 0, id: '', function: { name: '', arguments: '"dsh"' } }],
+          },
+        }],
+      },
+      {
+        choices: [{
+          delta: {
+            tool_calls: [{ index: 0, id: null, function: { name: null, arguments: '}' } }],
+          },
+        }],
+      },
+      { choices: [{ delta: {}, finish_reason: 'tool_calls' }] },
+      DONE,
+    )))
+
+    expect(chunks.filter(chunk => chunk.type === 'tool-call-delta')).toEqual([
+      { type: 'tool-call-delta', index: 0, id: 'call_real', name: 'search', argumentsDelta: '{"query":' },
+      { type: 'tool-call-delta', index: 0, id: 'call_real', name: 'search', argumentsDelta: '"dsh"' },
+      { type: 'tool-call-delta', index: 0, id: 'call_real', name: 'search', argumentsDelta: '}' },
+    ])
+    expect(chunks.find(chunk => chunk.type === 'block-end')).toEqual({
+      type: 'block-end',
+      index: 0,
+      block: { type: 'tool-call', id: 'call_real', name: 'search', arguments: '{"query":"dsh"}' },
+    })
+  })
+
   it('disambiguates parallel tool calls by wire index', async () => {
     const chunks = await collect(translate(feed(
       firstChunk,
@@ -312,20 +357,139 @@ describe('mapUsage', () => {
 })
 
 describe('translate: defensive tool-call branches', () => {
-  it('handles deltas that never carry id or name (empty-string fallbacks)', async () => {
+  it('synthesizes a stable id when deltas never carry one', async () => {
     const chunks = await collect(translate(feed(
       firstChunk,
-      // Hypothetical lenient wire: argument fragments with no id/name at all.
-      { choices: [{ delta: { tool_calls: [{ index: 0, function: { arguments: '{}' } }] } }] },
+      // Hypothetical lenient wire: argument fragments with no id at all.
+      { choices: [{ delta: { tool_calls: [{ index: 0, function: { name: 'search', arguments: '{"q":' } }] } }] },
+      { choices: [{ delta: { tool_calls: [{ index: 0, id: '', function: { arguments: '"dsh"}' } }] } }] },
       { choices: [{ delta: {}, finish_reason: 'tool_calls' }] },
       DONE,
-    )))
+    ), 'fixture'))
     expect(chunks).toEqual([
       { type: 'block-start', index: 0, blockType: 'tool-call' },
-      { type: 'tool-call-delta', index: 0, id: '', argumentsDelta: '{}' },
-      { type: 'block-end', index: 0, block: { type: 'tool-call', id: '', name: '', arguments: '{}' } },
+      { type: 'tool-call-delta', index: 0, id: 'call_fixture_0', name: 'search', argumentsDelta: '{"q":' },
+      { type: 'tool-call-delta', index: 0, id: 'call_fixture_0', name: 'search', argumentsDelta: '"dsh"}' },
+      { type: 'block-end', index: 0, block: { type: 'tool-call', id: 'call_fixture_0', name: 'search', arguments: '{"q":"dsh"}' } },
       { type: 'finish', reason: { kind: 'tool-calls' } },
     ])
+  })
+
+  it('gives parallel missing-id calls distinct stream-local ids', async () => {
+    const chunks = await collect(translate(feed(
+      firstChunk,
+      {
+        choices: [{
+          delta: {
+            tool_calls: [
+              { index: 0, function: { name: 'one', arguments: '{}' } },
+              { index: 1, function: { name: 'two', arguments: '{}' } },
+            ],
+          },
+        }],
+      },
+      { choices: [{ delta: {}, finish_reason: 'tool_calls' }] },
+      DONE,
+    ), 'parallel'))
+    expect(chunks.filter(chunk => chunk.type === 'block-end')).toEqual([
+      { type: 'block-end', index: 0, block: { type: 'tool-call', id: 'call_parallel_0', name: 'one', arguments: '{}' } },
+      { type: 'block-end', index: 1, block: { type: 'tool-call', id: 'call_parallel_1', name: 'two', arguments: '{}' } },
+    ])
+  })
+
+  it('probes past a sibling provider id that matches a synthesized base', async () => {
+    const chunks = await collect(translate(feed(
+      firstChunk,
+      {
+        choices: [{
+          delta: {
+            tool_calls: [
+              { index: 0, function: { name: 'missing-id', arguments: '{}' } },
+              { index: 1, id: 'call_collision_0', function: { name: 'provider-id', arguments: '{}' } },
+            ],
+          },
+        }],
+      },
+      { choices: [{ delta: {}, finish_reason: 'tool_calls' }] },
+      DONE,
+    ), 'collision'))
+
+    expect(chunks.filter(chunk => chunk.type === 'tool-call-delta').map(chunk => chunk.id)).toEqual([
+      'call_collision_0',
+      'call_collision_0',
+    ])
+    expect(chunks.filter(chunk => chunk.type === 'block-end')).toEqual([
+      { type: 'block-end', index: 0, block: { type: 'tool-call', id: 'call_collision_0_1', name: 'missing-id', arguments: '{}' } },
+      { type: 'block-end', index: 1, block: { type: 'tool-call', id: 'call_collision_0', name: 'provider-id', arguments: '{}' } },
+    ])
+  })
+
+  it('rejects duplicate non-empty provider ids before emitting authoritative blocks', async () => {
+    await expect(collect(translate(feed(
+      firstChunk,
+      {
+        choices: [{
+          delta: {
+            tool_calls: [
+              { index: 0, id: 'duplicate', function: { name: 'one', arguments: '{}' } },
+              { index: 1, id: 'duplicate', function: { name: 'two', arguments: '{}' } },
+            ],
+          },
+        }],
+      },
+      { choices: [{ delta: {}, finish_reason: 'tool_calls' }] },
+      DONE,
+    ), 'duplicate'))).rejects.toMatchObject({ code: 'MALFORMED_RESPONSE' })
+  })
+
+  it('lets max-token pruning drop duplicate-id calls while preserving safe text', async () => {
+    const chunks = await collect(translate(feed(
+      firstChunk,
+      { choices: [{ delta: { content: 'safe prefix' } }] },
+      {
+        choices: [{
+          delta: {
+            tool_calls: [
+              { index: 0, id: 'duplicate', function: { name: 'one', arguments: '{' } },
+              { index: 1, id: 'duplicate', function: { name: 'two', arguments: '{' } },
+            ],
+          },
+        }],
+      },
+      { choices: [{ delta: {}, finish_reason: 'length' }] },
+      DONE,
+    ), 'truncated-duplicate'))
+    const assembler = new BlockAssembler()
+    for (const chunk of chunks) assembler.push(chunk)
+
+    expect(assembler.blocks()).toEqual([{ type: 'text', text: 'safe prefix' }])
+    expect(assembler.finish).toEqual({ kind: 'max-tokens' })
+  })
+
+  it('preserves a terminal provider error instead of validating discarded duplicate-id calls', async () => {
+    const chunks = await collect(translate(feed(
+      firstChunk,
+      {
+        choices: [{
+          delta: {
+            tool_calls: [
+              { index: 0, id: 'duplicate', function: { name: 'one', arguments: '{' } },
+              { index: 1, id: 'duplicate', function: { name: 'two', arguments: '{' } },
+            ],
+          },
+        }],
+      },
+      { choices: [{ delta: {}, finish_reason: 'content_filter' }] },
+      DONE,
+    ), 'errored-duplicate'))
+
+    expect(chunks.at(-1)).toEqual({
+      type: 'finish',
+      reason: {
+        kind: 'error',
+        failure: { message: 'model stopped: content_filter', code: 'CONTENT_FILTER' },
+      },
+    })
   })
 
   it('handles tool_call deltas with a function object but no arguments field', async () => {

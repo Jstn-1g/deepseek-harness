@@ -1,0 +1,6 @@
+# Bilingual-pair consistency record (docs/i18n/README.md): the git blob hash of each
+# side as of the last confirmed-consistent state. Both languages carry equal authority;
+# after editing either side, bring the other along and re-record with:
+#   pnpm run verify-translation-pairing --write .agents/notes/implemented/bug-fix/2026-08-24-streamed-tool-call-identity.md
+2026-08-24-streamed-tool-call-identity.md: 23d091ca4f064067eb2ff33ecb07096f03832a3a
+2026-08-24-streamed-tool-call-identity.zh.md: 6918a4b98f451e4a16e491783cadbdccc065b35f

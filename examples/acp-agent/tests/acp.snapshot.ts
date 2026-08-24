@@ -17,6 +17,7 @@ import {
 import { resolvePwshPath } from '@deepseek-ai/dsh-pwsh-local'
 import { parseSessionLog } from '@deepseek-ai/dsh-llm-replay'
 import { OFFLOADED_IMAGE_TEXT } from '@deepseek-ai/dsh-llm'
+import { Session, SessionId, type SessionEvent } from '@deepseek-ai/dsh-session'
 
 /**
  * The acp-agent example's snapshot suite: the scenario table for
@@ -905,6 +906,137 @@ it('pins native DeepSeek Files offload and inline fallback in assembled requests
     await new Promise<void>(resolve => server.close(() => { resolve() }))
   }
 }, 45_000)
+
+it('keeps preserved and synthesized DeepSeek tool-call identities durable across model steps', async () => {
+  const requests: Array<{ messages?: unknown }> = []
+  const server = createServer((request: IncomingMessage, response: ServerResponse) => {
+    const chunks: Buffer[] = []
+    request.on('data', (chunk: Buffer) => { chunks.push(chunk) })
+    request.on('end', () => {
+      if (request.url !== '/chat/completions') {
+        response.writeHead(404).end()
+        return
+      }
+      requests.push(JSON.parse(Buffer.concat(chunks).toString('utf8')) as { messages?: unknown })
+      // The spawned Windows process exits immediately after the scenario; close
+      // each local SSE connection so undici has no keep-alive handle to tear down.
+      response.writeHead(200, { 'content-type': 'text/event-stream', connection: 'close' })
+      const events = requests.length === 1
+        ? [
+          'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_real","type":"function","function":{"name":"read","arguments":"{\\"file_path\\":\\"greeting.txt\\"}"}}]},"index":0,"finish_reason":null}]}',
+          'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"","type":"function","function":{"name":"","arguments":""}}]},"index":0,"finish_reason":null}]}',
+          'data: {"choices":[{"delta":{},"index":0,"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":3,"completion_tokens":1}}',
+          'data: [DONE]',
+          '',
+        ]
+        : requests.length <= 3
+          ? [
+            'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"","type":"function","function":{"name":"","arguments":"{}"}}]},"index":0,"finish_reason":null}]}',
+            'data: {"choices":[{"delta":{},"index":0,"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":4,"completion_tokens":1}}',
+            'data: [DONE]',
+            '',
+          ]
+          : [
+            'data: {"choices":[{"delta":{"content":"DONE"},"index":0,"finish_reason":null}]}',
+            'data: {"choices":[{"delta":{},"index":0,"finish_reason":"stop"}],"usage":{"prompt_tokens":6,"completion_tokens":1}}',
+            'data: [DONE]',
+            '',
+          ]
+      response.end(events.join('\n\n'))
+    })
+  })
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+  const address = server.address()
+  if (address === null || typeof address === 'string') throw new Error('tool-call identity server has no port')
+
+  const input: InputScript = {
+    steps: [
+      { op: 'initialize' },
+      { op: 'newSession' },
+      { op: 'prompt', text: 'Read greeting.txt once, then report the result.' },
+    ],
+  }
+  try {
+    const result = await runScenario(input, {
+      agent: AGENT,
+      mode: 'record',
+      configPath: IMAGE_OFFLOAD_CONFIG,
+      fixtureFile: join(SNAPSHOTS_DIR, 'streamed-tool-call-identity', 'session.jsonl'),
+      workspaceDir: join(SNAPSHOTS_DIR, 'fs-read', 'workspace'),
+      env: {
+        DSH_SNAPSHOT_API_KEY: 'snapshot-tool-call-key',
+        DSH_SNAPSHOT_BASE_URL: `http://127.0.0.1:${address.port}`,
+      },
+    })
+    expect(result.stderr).toBe('')
+    expect(requests).toHaveLength(4)
+
+    type ProviderMessage = {
+      role?: string
+      tool_call_id?: string
+      tool_calls?: Array<{ id?: string; function?: { name?: string; arguments?: string } }>
+    }
+    const providerPairs = requests.slice(1).map((request) => {
+      const messages = request.messages as ProviderMessage[] | undefined
+      const assistant = messages?.findLast(message => message.role === 'assistant' && message.tool_calls !== undefined)
+      const tool = messages?.findLast(message => message.role === 'tool')
+      return { call: assistant?.tool_calls?.[0], resultId: tool?.tool_call_id }
+    })
+    expect(providerPairs[0]).toEqual({
+      call: {
+        id: 'call_real',
+        type: 'function',
+        function: { name: 'read', arguments: '{"file_path":"greeting.txt"}' },
+      },
+      resultId: 'call_real',
+    })
+    const synthesizedProviderIds = providerPairs.slice(1).map(pair => pair.call?.id)
+    expect(synthesizedProviderIds[0]).toMatch(/^call_[0-9a-f]{32}_0$/)
+    expect(synthesizedProviderIds[1]).toMatch(/^call_[0-9a-f]{32}_0$/)
+    expect(synthesizedProviderIds[0]).not.toBe(synthesizedProviderIds[1])
+    expect(providerPairs.slice(1).map(pair => pair.resultId)).toEqual(synthesizedProviderIds)
+    expect(providerPairs.slice(1).map(pair => pair.call?.function?.name)).toEqual(['', ''])
+
+    type DurableEvent = {
+      type?: string
+      data?: {
+        callId?: string
+        error?: { code?: string }
+        message?: {
+          source?: { callId?: string }
+          content?: Array<{ type?: string; id?: string; toolCallId?: string }>
+        }
+      }
+    }
+    const durable = parseSessionLog(result.sessionLogs[0]?.content ?? '') as DurableEvent[]
+    const assistantIds = durable
+      .filter(event => event.type === 'assistant/message')
+      .flatMap(event => event.data?.message?.content ?? [])
+      .filter(block => block.type === 'tool-call')
+      .map(block => block.id)
+    const callIds = durable.filter(event => event.type === 'tool/call').map(event => event.data?.callId)
+    const toolResults = durable.filter(event => event.type === 'tool/result')
+    const resultSourceIds = toolResults.map(event => event.data?.message?.source?.callId)
+    const resultBlockIds = toolResults.map(event => event.data?.message?.content?.[0]?.toolCallId)
+    expect(assistantIds).toEqual(['call_real', ...synthesizedProviderIds])
+    expect(callIds).toEqual(assistantIds)
+    expect(resultSourceIds).toEqual(assistantIds)
+    expect(resultBlockIds).toEqual(assistantIds)
+    expect(toolResults.map(event => event.data?.error?.code)).toEqual([undefined, 'UNKNOWN_TOOL', 'UNKNOWN_TOOL'])
+
+    const reloaded = Session.create(
+      SessionId('acp-streamed-tool-call-identity-reload'),
+      structuredClone(durable) as SessionEvent[],
+    )
+    const reloadedIds = reloaded.deriveMessages().flatMap(message => message.content)
+      .flatMap(block => block.type === 'tool-call'
+        ? [String(block.id)]
+        : block.type === 'tool-result' ? [String(block.toolCallId)] : [])
+    expect(reloadedIds).toEqual(assistantIds.flatMap(id => [id, id]))
+  } finally {
+    await new Promise<void>(resolve => server.close(() => { resolve() }))
+  }
+})
 
 it('packed ACP fixture retains every chunk row kind without changing the logical session', () => {
   const source = fixtureText(PACKED_CHUNKS_SOURCE)

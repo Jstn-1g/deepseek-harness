@@ -6,7 +6,7 @@
 
 import { Context, Service } from '@deepseek-ai/cordis'
 import z from '@deepseek-ai/schemastery'
-import { BlockAssembler, deepFreeze } from '@deepseek-ai/dsh-llm'
+import { BlockAssembler, deepFreeze, modelStepCallIdNamespace } from '@deepseek-ai/dsh-llm'
 import type { Message, TokenUsage } from '@deepseek-ai/dsh-llm'
 import type { EpochHeader, Session, SessionEvent } from '@deepseek-ai/dsh-session'
 import { canonicalHeader, headerEquals, isSurfaceEvent } from '@deepseek-ai/dsh-session'
@@ -282,7 +282,7 @@ export class TokenMeter extends Service {
     const sourceSeqs = event.sourceEventSeqs
     if (sourceSeqs === undefined) return durableEventTokens
 
-    const assembler = new BlockAssembler()
+    const assembler = new BlockAssembler(modelStepCallIdNamespace(event.data.turn, event.data.step))
     const seen = new Set<number>()
     for (const seq of sourceSeqs) {
       if (seq >= event.seq) {

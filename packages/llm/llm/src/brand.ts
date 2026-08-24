@@ -25,8 +25,8 @@ export function MessageId(id: string): MessageId {
 }
 
 /**
- * Correlates a model-issued tool call with its result. Provider-issued for
- * real adapters; synthesized by mocks/assembler fallbacks.
+ * Correlates a model-issued tool call with its result. Provider-issued when
+ * available; an adapter or assembler may synthesize a stable fallback.
  */
 export type CallId = Branded<'CallId'>
 

@@ -7,6 +7,7 @@
  */
 
 import { CallId } from './brand.ts'
+import { HarnessError } from './error.ts'
 import { assertNever } from './never.ts'
 import { createMessage } from './message.ts'
 import type { Message, MessageSource } from './message.ts'
@@ -23,6 +24,24 @@ interface PartialBlock {
 }
 
 /**
+ * Build the deterministic 32-hex namespace used to reassemble one durable
+ * agent model step without changing synthesized tool-call ids.
+ * @param turn - positive safe-integer turn number from the session event.
+ * @param step - positive safe-integer step number from the session event.
+ * @returns the fixed-width turn/step namespace; separate sessions may reuse it because their histories are isolated.
+ * @throws RangeError when either coordinate is not a positive safe integer.
+ */
+export function modelStepCallIdNamespace(turn: number, step: number): string {
+  const encode = (value: number, label: string): string => {
+    if (!Number.isSafeInteger(value) || value <= 0) {
+      throw new RangeError(`${label} must be a positive safe integer`)
+    }
+    return value.toString(16).padStart(16, '0')
+  }
+  return `${encode(turn, 'turn')}${encode(step, 'step')}`
+}
+
+/**
  * Incrementally assembles raw {@link StreamChunk}s into complete
  * {@link ContentBlock}s and a final assistant {@link Message}.
  *
@@ -32,14 +51,32 @@ interface PartialBlock {
  *
  * Tolerant of delta-only protocols (no block-start/end); deltas arriving for
  * an index already closed by `block-end` are ignored (malformed stream) so a
- * misbehaving adapter cannot grow memory or corrupt a completed block.
+ * misbehaving adapter cannot grow memory or corrupt a completed block. For a
+ * delta-only tool call, the last non-empty id and name win; a missing id uses
+ * the supplied replay-stable namespace or a lazily created UUID fallback and
+ * cannot collide with a sibling provider id. The agent loop supplies the same
+ * fixed-width turn/step namespace when persisted chunks are reassembled.
+ * Duplicate non-empty sibling ids among retained calls make
+ * assembly fail with `MALFORMED_RESPONSE`; calls dropped after a `max-tokens`
+ * finish cannot poison otherwise safe text. An explicit `block-end` remains
+ * authoritative.
  */
 export class BlockAssembler {
   private partials = new Map<number, PartialBlock>()
   private order: number[] = []
+  private synthesizedCallIdNamespace: string | undefined
   private _usage: TokenUsage | undefined
   private _finish: FinishReason | undefined
   private _replayState: ReplayEnvelope | undefined
+
+  /**
+   * @param synthesizedCallIdNamespace - optional stable namespace for fallback
+   *   tool-call ids. Reassemblers of the same raw chunks supply the same value;
+   *   when omitted, the first missing id lazily creates a fresh UUID namespace.
+   */
+  constructor(synthesizedCallIdNamespace?: string) {
+    this.synthesizedCallIdNamespace = synthesizedCallIdNamespace
+  }
 
   /**
    * Feed one chunk into the assembly state.
@@ -68,7 +105,7 @@ export class BlockAssembler {
       case 'tool-call-delta': {
         const partial = this.ensure(chunk.index, 'tool-call')
         if (partial.block) return // closed by block-end; ignore stragglers
-        partial.toolCallId = chunk.id
+        if (chunk.id) partial.toolCallId = chunk.id
         if (chunk.name) partial.toolCallName = chunk.name
         partial.toolCallArguments += chunk.argumentsDelta
         return
@@ -104,14 +141,24 @@ export class BlockAssembler {
     return partial
   }
 
-  private assemble(partial: PartialBlock, index: number): ContentBlock {
+  /** Allocate one stable request-local fallback outside the provider-id set. */
+  private synthesizedCallId(index: number, claimed: Set<string>): CallId {
+    this.synthesizedCallIdNamespace ??= crypto.randomUUID().replaceAll('-', '')
+    const base = `call_${this.synthesizedCallIdNamespace}_${index}`
+    let candidate = base
+    for (let suffix = 1; claimed.has(candidate); suffix++) candidate = `${base}_${suffix}`
+    claimed.add(candidate)
+    return CallId(candidate)
+  }
+
+  private assemble(partial: PartialBlock, index: number, claimedCallIds: Set<string>): ContentBlock {
     if (partial.block) return partial.block
     switch (partial.blockType) {
       case 'text': return { type: 'text', text: partial.text }
       case 'reasoning': return { type: 'reasoning', text: partial.text }
       case 'tool-call': return {
         type: 'tool-call',
-        id: partial.toolCallId ?? CallId(`call-${index}`),
+        id: partial.toolCallId ?? this.synthesizedCallId(index, claimedCallIds),
         name: partial.toolCallName ?? '',
         arguments: partial.toolCallArguments,
       }
@@ -132,7 +179,21 @@ export class BlockAssembler {
    * and replay metadata both derive from this result, so they cannot disagree.
    */
   private assembled(): { blocks: ContentBlock[]; replay: ReplayEnvelope | undefined } {
-    const all = this.order.map(index => this.assemble(this.mustGet(index), index))
+    // Reserve every non-empty provider/adapter id before synthesizing any
+    // fallback, including ids on later siblings in the stream order.
+    const claimedCallIds = new Set<string>()
+    for (const index of this.order) {
+      const partial = this.mustGet(index)
+      const blockType = partial.block?.type ?? partial.blockType
+      if (this.finish.kind === 'max-tokens' && blockType === 'tool-call') continue
+      const id = partial.block?.type === 'tool-call' ? partial.block.id : partial.toolCallId
+      if (!id) continue
+      if (claimedCallIds.has(id)) {
+        throw new HarnessError('stream reused a non-empty tool-call id across sibling calls', 'MALFORMED_RESPONSE')
+      }
+      claimedCallIds.add(id)
+    }
+    const all = this.order.map(index => this.assemble(this.mustGet(index), index, claimedCallIds))
     const kept = this.finish.kind === 'max-tokens'
       ? all.map(block => block.type !== 'tool-call')
       : undefined
@@ -171,7 +232,7 @@ export class BlockAssembler {
         const partial = this.mustGet(index)
         const type = partial.block?.type ?? partial.blockType
         if (type !== 'text' && type !== 'reasoning') return undefined
-        return this.assemble(partial, index)
+        return this.assemble(partial, index, new Set())
       })
       .filter((block): block is ContentBlock =>
         (block?.type === 'text' || block?.type === 'reasoning') && block.text.trim() !== '')

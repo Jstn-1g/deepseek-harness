@@ -16,14 +16,16 @@ import type {
   RequestErrorAction,
 } from '@deepseek-ai/dsh-agent'
 import { Inbox, agentEvents, assembleContextFor } from '@deepseek-ai/dsh-agent'
-import type { GenerateOptions, LlmCallConfig, Message, PreparedLlmCall } from '@deepseek-ai/dsh-llm'
+import type { GenerateOptions, LlmCallConfig, LlmFailure, Message, PreparedLlmCall } from '@deepseek-ai/dsh-llm'
 import {
   BlockAssembler,
+  HarnessError,
   LlmError,
   createAssistantMessage,
   deepFreeze,
   errorChain,
   markAgentLoopRequest,
+  modelStepCallIdNamespace,
 } from '@deepseek-ai/dsh-llm'
 import type { Scope } from '@deepseek-ai/dsh-scope'
 import { createScope } from '@deepseek-ai/dsh-scope'
@@ -340,7 +342,27 @@ export class ReactLoopAgent implements Agent {
       const { request, preparedCall } = await this.buildRequest(
         turn, step, assembly.tools, system, this.session.deriveMessages(), signal,
       )
-      const assembler = new BlockAssembler()
+      const handleRequestError = async (failure: LlmFailure, cause?: unknown): Promise<void> => {
+        const action = await this.dispatch.waterfall(
+          'agent/request-error', {
+            turn,
+            step,
+            provider: request.provider,
+            failure,
+            retryPolicy: preparedCall?.retryPolicy,
+            signal,
+          },
+          () => Promise.resolve<RequestErrorAction>(undefined),
+        )
+        signal.throwIfAborted()
+        if (action?.kind !== 'retry') {
+          throw new LlmError(failure.message, failure.code, {
+            ...failure,
+            ...cause === undefined ? {} : { cause },
+          })
+        }
+      }
+      const assembler = new BlockAssembler(modelStepCallIdNamespace(turn, step))
       const chunkSeqs: number[] = []
       try {
         const stream = preparedCall?.stream(request) ?? this.loopCtx.llm.stream(request)
@@ -371,30 +393,26 @@ export class ReactLoopAgent implements Agent {
       }
       const finish = assembler.finish
       if (finish.kind === 'error' || finish.kind === 'aborted') {
-        const action = await this.dispatch.waterfall(
-          'agent/request-error', {
-            turn,
-            step,
-            provider: request.provider,
-            failure: finish.failure,
-            retryPolicy: preparedCall?.retryPolicy,
-            signal,
-          },
-          () => Promise.resolve<RequestErrorAction>(undefined),
-        )
-        signal.throwIfAborted()
-        if (action?.kind !== 'retry') {
-          throw new LlmError(finish.failure.message, finish.failure.code, finish.failure)
-        }
+        await handleRequestError(finish.failure)
         continue
       }
 
+      let content: Message['content']
+      let replayState: typeof assembler.replayState
+      try {
+        content = assembler.blocks()
+        replayState = assembler.replayState
+      } catch (error: unknown) {
+        if (!(error instanceof HarnessError)) throw error
+        await handleRequestError({ message: error.message, code: error.code }, error)
+        continue
+      }
       const message = createAssistantMessage({
-        content: assembler.blocks(),
+        content,
         source: {
           provider: request.provider,
           model: request.model,
-          ...assembler.replayState !== undefined ? { replayState: assembler.replayState } : {},
+          ...replayState !== undefined ? { replayState } : {},
         },
       })
       this.session.append(

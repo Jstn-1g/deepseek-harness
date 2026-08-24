@@ -95,6 +95,7 @@ DeepSeek 请求身份独立于应用归因。凭据解析成功后，每个提�
 - 只支持流式输出（`stream_options.include_usage` 始终开启）。`usage` 可能附着在 finish 分片上，也可能作为尾随的纯 usage 分片到达；转换器会将两者都延迟到 `[DONE]`，因此 `usage` 始终位于 `finish` 之前，`finish` 之后不会出现任何内容。
 - 适配器持有的 `off` 推理强度映射为 `thinking: {type: 'disabled'}`，绝不会以 `reasoning_effort: 'off'` 通过协议发送。
 - 第一个思考模式分片携带 `reasoning_content: ""`，系统会处理它（不会产生多余 reasoning 块）。
+- 工具调用身份会在后续分片中保留协议里最新的非空 `id` 和函数名；空值、null、缺失值或非 string 占位值都不能抹去这两个值。始终没有收到可用 id 的调用，会在各增量分片及其权威 `block-end` 中获得流内唯一的合成 id。最终合成会先保留每个真实兄弟 id，并在冲突时探测后缀；后来出现的可用提供方 id 仍会替换临时值。保留调用中重复的非空提供方 id 会在权威块或工具分发前以 `MALFORMED_RESPONSE` 失败，并进入 loop 的常规请求错误路径。`max-tokens` 响应则会在身份校验前丢弃可能已截断的调用，从而保留所有安全文本；提供方终止错误会保留原始失败，不会校验绝不可能分发的调用。适配器不会虚构缺失的函数名，因此该调用会沿用现有的 `UNKNOWN_TOOL` 结果路径，同时不会使会话变得无法加载。
 - **推理回传规则**：每个携带推理内容的 assistant 轮次都会将 `reasoning_content` 序列化回历史。思考模式在工具调用轮次上必需它；DeepSeek 在其他轮次上会忽略它，而将该对话重新编码转发给其他厂商的网关，要靠对回传原文取哈希来恢复该轮次上游的思考签名。
 - 支持图片的 user 消息会保留文本／图片顺序。Tool role 内容仍为字符串；连续工具结果中的图片会用 `Attached image(s) from tool result:` 汇总到随后一条 user 消息。
 - Cache 计量：`cacheReadTokens` ← `prompt_cache_hit_tokens` / `prompt_tokens_details.cached_tokens`；DeepSeek 不报告 cache-write 指标。

@@ -266,6 +266,26 @@ describe('Session', () => {
         message: 'message must have tool source',
       },
       {
+        name: 'empty tool call id',
+        event: {
+          type: 'tool/result', seq: 0, time: 1, surfaceOp: 'append',
+          data: {
+            turn: 1,
+            step: 1,
+            message: {
+              ...tool,
+              source: { kind: 'tool', callId: '' },
+              content: [{
+                type: 'tool-result',
+                toolCallId: '',
+                content: [{ type: 'text', text: 'result' }],
+              }],
+            },
+          },
+        },
+        message: 'message must have tool source',
+      },
+      {
         name: 'tool tuple',
         event: {
           type: 'tool/result', seq: 0, time: 1, surfaceOp: 'append',

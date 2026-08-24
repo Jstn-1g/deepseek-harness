@@ -2,7 +2,8 @@
  * Translate DeepSeek SSE payloads with one stateful harness block per content, reasoning, or tool
  * call index. An empty initial reasoning delta does not open a block. Finish reason and the latest
  * usage are deferred until `[DONE]`, covering both finish-attached and trailing usage-only shapes
- * while ensuring no chunk follows `finish`.
+ * while ensuring no chunk follows `finish`. Tool-call identity retains non-empty provider values;
+ * a call that never receives an id uses a stream-unique synthesized fallback.
  *
  * Translate DeepSeek wire chunks into the harness `StreamChunk` protocol.
  * @module dsh-llm-deepseek/translate
@@ -21,6 +22,38 @@ interface OpenBlock {
   /** tool-call only */
   callId?: string
   name?: string
+}
+
+/** Provisional identity used by deltas before every sibling provider id is known. */
+function toolCallId(block: OpenBlock, namespace: string): CallId {
+  return CallId(block.callId ?? `call_${namespace}_${block.index}`)
+}
+
+/** Finalize missing ids after reserving every non-empty provider-issued sibling id. */
+function finalizeToolCallIds(
+  blocks: readonly OpenBlock[],
+  namespace: string,
+  rejectDuplicateProviderIds: boolean,
+): void {
+  const claimed = new Set<string>()
+  for (const block of blocks) {
+    if (block.kind !== 'tool-call' || block.callId === undefined) continue
+    if (claimed.has(block.callId)) {
+      if (rejectDuplicateProviderIds) {
+        throw new LlmError('model reused a non-empty tool-call id across sibling calls', 'MALFORMED_RESPONSE')
+      }
+      continue
+    }
+    claimed.add(block.callId)
+  }
+  for (const block of blocks) {
+    if (block.kind !== 'tool-call' || block.callId !== undefined) continue
+    const base = `call_${namespace}_${block.index}`
+    let candidate = base
+    for (let suffix = 1; claimed.has(candidate); suffix++) candidate = `${base}_${suffix}`
+    block.callId = candidate
+    claimed.add(candidate)
+  }
 }
 
 /**
@@ -62,13 +95,13 @@ export function mapUsage(usage: WireUsage): TokenUsage {
 }
 
 /** Assemble the final ContentBlock for one open block. */
-function closeBlock(block: OpenBlock): ContentBlock {
+function closeBlock(block: OpenBlock, callIdNamespace: string): ContentBlock {
   switch (block.kind) {
     case 'text': return { type: 'text', text: block.text }
     case 'reasoning': return { type: 'reasoning', text: block.text }
     case 'tool-call': return {
       type: 'tool-call',
-      id: CallId(block.callId ?? ''),
+      id: toolCallId(block, callIdNamespace),
       name: block.name ?? '',
       arguments: block.text,
     }
@@ -79,11 +112,15 @@ function closeBlock(block: OpenBlock): ContentBlock {
  * Consume SSE data payloads (ending with `[DONE]`) and yield StreamChunks.
  * Malformed JSON payloads abort the stream with `MALFORMED_RESPONSE`.
  * @param payloads - SSE data payloads from {@link parseSse}, `[DONE]`-terminated.
+ * @param callIdNamespace - stream-local namespace for missing tool-call ids; defaults to a fresh UUID.
  * @returns deltas as they arrive; `block-end`s, `usage`, and `finish` are all deferred to the `[DONE]` sentinel.
  *   A `stop` (or absent) finish with no opened blocks is a degenerate provider completion and maps to an
  *   `EMPTY_RESPONSE` error finish instead of a successful empty message.
  */
-export async function* translate(payloads: AsyncIterable<string>): AsyncGenerator<StreamChunk> {
+export async function* translate(
+  payloads: AsyncIterable<string>,
+  callIdNamespace = crypto.randomUUID().replaceAll('-', ''),
+): AsyncGenerator<StreamChunk> {
   let nextIndex = 0
   let textBlock: OpenBlock | undefined
   let reasoningBlock: OpenBlock | undefined
@@ -100,11 +137,16 @@ export async function* translate(payloads: AsyncIterable<string>): AsyncGenerato
 
   for await (const payload of payloads) {
     if (payload === DONE) {
+      const reason = pendingFinish ?? { kind: 'stop' as const }
+      // Truncated tool calls are never retained or dispatched by the shared
+      // assembler, and an error finish preserves the provider's original
+      // failure; neither kind lets unusable sibling identity poison safe text.
+      const dispatchable = reason.kind === 'stop' || reason.kind === 'tool-calls'
+      finalizeToolCallIds(order, callIdNamespace, dispatchable)
       for (const block of order) {
-        yield { type: 'block-end', index: block.index, block: closeBlock(block) }
+        yield { type: 'block-end', index: block.index, block: closeBlock(block, callIdNamespace) }
       }
       if (pendingUsage) yield { type: 'usage', usage: pendingUsage }
-      const reason = pendingFinish ?? { kind: 'stop' as const }
       yield {
         type: 'finish',
         reason: reason.kind === 'stop' && order.length === 0
@@ -156,14 +198,15 @@ export async function* translate(payloads: AsyncIterable<string>): AsyncGenerato
           toolBlocks.set(call.index, block)
           yield { type: 'block-start', index: block.index, blockType: 'tool-call' }
         }
-        if (call.id !== undefined) block.callId = call.id
-        if (call.function?.name !== undefined) block.name = call.function.name
+        if (typeof call.id === 'string' && call.id.length > 0) block.callId = call.id
+        const name = call.function?.name
+        if (typeof name === 'string' && name.length > 0) block.name = name
         const fragment = call.function?.arguments ?? ''
         block.text += fragment
         yield {
           type: 'tool-call-delta',
           index: block.index,
-          id: CallId(block.callId ?? ''),
+          id: toolCallId(block, callIdNamespace),
           ...block.name !== undefined ? { name: block.name } : {},
           argumentsDelta: fragment,
         }

@@ -6,7 +6,7 @@
 import { describe, expect, it } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import { createUserMessage, CallId, StreamChunk  } from '@deepseek-ai/dsh-llm'
-import SessionStore, { SessionEvent, SessionId } from '@deepseek-ai/dsh-session'
+import SessionStore, { Session, SessionEvent, SessionId } from '@deepseek-ai/dsh-session'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import LlmRuntime from '@deepseek-ai/dsh-llm'
 import ToolRuntime, { defineContentToolFixture, TOOL_ABORTED_BEFORE_DISPATCH, TOOL_RUNTIME_SCHEDULER, type PostToolDecision, type PreToolDecision } from '@deepseek-ai/dsh-tools'
@@ -758,5 +758,136 @@ describe('code-mode native-tool denial through the agent loop', () => {
       name: 'ToolNotFoundError',
       code: 'UNKNOWN_TOOL',
     })
+  })
+})
+
+describe('tool-call identity durability', () => {
+  it('keeps missing-id calls unique across responses and pairs missing names with UNKNOWN_TOOL', async () => {
+    const missingIdentityResponse: StreamChunk[] = [
+      { type: 'block-start', index: 0, blockType: 'tool-call' },
+      { type: 'tool-call-delta', index: 0, id: CallId(''), name: '', argumentsDelta: '{}' },
+      { type: 'usage', usage: { inputTokens: 5, outputTokens: 1 } },
+      { type: 'finish', reason: { kind: 'tool-calls' } },
+    ]
+    const adapter = new MockAdapter([
+      missingIdentityResponse,
+      missingIdentityResponse,
+      textResponse('done'),
+    ])
+    const ctx = await harness(adapter)
+    const agent = ctx.agentLoop.create(SessionId('empty-streamed-call-id'), { provider: 'mock', model: 'mock' })
+
+    agent.followup(createUserMessage({ content: [{ type: 'text', text: 'call the missing tool' }], source: { kind: 'user' } }))
+    await waitForIdle(ctx, agent)
+
+    const sessionEvents = events(agent)
+    const assistantCalls = sessionEvents
+      .filter(event => event.type === 'assistant/message')
+      .flatMap(event => event.data.message.content.filter(block => block.type === 'tool-call'))
+    const calls = sessionEvents.filter(event => event.type === 'tool/call')
+    const results = sessionEvents.filter(event => event.type === 'tool/result')
+    expect(assistantCalls).toHaveLength(2)
+    expect(calls).toHaveLength(2)
+    expect(results).toHaveLength(2)
+    const callIds = assistantCalls.map(block => block.id)
+    expect(callIds).toEqual([
+      CallId('call_00000000000000010000000000000001_0'),
+      CallId('call_00000000000000010000000000000002_0'),
+    ])
+    expect(callIds[0]).not.toBe(callIds[1])
+    expect(assistantCalls.map(block => block.name)).toEqual(['', ''])
+    expect(calls.map(event => event.data.callId)).toEqual(callIds)
+    expect(results.map(event => event.data.message.source.callId)).toEqual(callIds)
+    expect(results.map(event => event.data.message.content[0]?.toolCallId)).toEqual(callIds)
+    for (const result of results) {
+      expect(result.data.error).toMatchObject({ name: 'ToolNotFoundError', code: 'UNKNOWN_TOOL' })
+    }
+
+    const reloaded = Session.create(SessionId('empty-streamed-call-id-reloaded'), structuredClone(sessionEvents))
+    const reloadedPair = reloaded.deriveMessages().flatMap(message => message.content)
+      .filter(block => block.type === 'tool-call' || block.type === 'tool-result')
+    expect(reloadedPair).toMatchObject([
+      { type: 'tool-call', id: callIds[0], name: '' },
+      { type: 'tool-result', toolCallId: callIds[0], isError: true },
+      { type: 'tool-call', id: callIds[1], name: '' },
+      { type: 'tool-result', toolCallId: callIds[1], isError: true },
+    ])
+  })
+
+  it('routes retained duplicate ids through request-error with their malformed-response code', async () => {
+    const adapter = new MockAdapter([
+      multiCall([
+        { id: 'duplicate', name: 'one', args: {} },
+        { id: 'duplicate', name: 'two', args: {} },
+      ]),
+    ])
+    const ctx = await harness(adapter)
+    const failures: { message: string; code: string }[] = []
+    ctx.on('agent/request-error', async ({ failure }) => { failures.push(failure) })
+    const agent = ctx.agentLoop.create(SessionId('duplicate-call-id-error'), { provider: 'mock', model: 'mock' })
+
+    agent.followup(createUserMessage({ content: [{ type: 'text', text: 'go' }], source: { kind: 'user' } }))
+    await waitForIdle(ctx, agent)
+
+    expect(failures).toEqual([{
+      message: 'stream reused a non-empty tool-call id across sibling calls',
+      code: 'MALFORMED_RESPONSE',
+    }])
+    expect(events(agent).findLast(event => event.type === 'turn/end')).toMatchObject({
+      data: { reason: { kind: 'error', error: { code: 'MALFORMED_RESPONSE' } } },
+    })
+    expect(events(agent).some(event => event.type === 'assistant/message' || event.type === 'tool/call')).toBe(false)
+  })
+
+  it('retries retained duplicate ids when request-error asks for recovery', async () => {
+    const adapter = new MockAdapter([
+      multiCall([
+        { id: 'duplicate', name: 'one', args: {} },
+        { id: 'duplicate', name: 'two', args: {} },
+      ]),
+      textResponse('recovered'),
+    ])
+    const ctx = await harness(adapter)
+    const failures: string[] = []
+    ctx.on('agent/request-error', async ({ failure }) => {
+      failures.push(failure.code)
+      return { kind: 'retry' }
+    })
+    const agent = ctx.agentLoop.create(SessionId('duplicate-call-id-retry'), { provider: 'mock', model: 'mock' })
+
+    agent.followup(createUserMessage({ content: [{ type: 'text', text: 'go' }], source: { kind: 'user' } }))
+    await waitForIdle(ctx, agent)
+
+    expect(failures).toEqual(['MALFORMED_RESPONSE'])
+    expect(adapter.requests).toHaveLength(2)
+    expect(agent.session.deriveMessages().at(-1)?.content).toEqual([{ type: 'text', text: 'recovered' }])
+    expect(events(agent).findLast(event => event.type === 'turn/end')).toMatchObject({
+      data: { reason: { kind: 'completed' } },
+    })
+  })
+
+  it('reconstructs the same missing id when raw step chunks are replayed in a fresh session', async () => {
+    const missingIdentityResponse: StreamChunk[] = [
+      { type: 'tool-call-delta', index: 0, id: CallId(''), name: '', argumentsDelta: '{}' },
+      { type: 'finish', reason: { kind: 'tool-calls' } },
+    ]
+    const run = async (sessionId: string): Promise<CallId> => {
+      const adapter = new MockAdapter([missingIdentityResponse, textResponse('done')])
+      const ctx = await harness(adapter)
+      const agent = ctx.agentLoop.create(SessionId(sessionId), { provider: 'mock', model: 'mock' })
+      agent.followup(createUserMessage({ content: [{ type: 'text', text: 'go' }], source: { kind: 'user' } }))
+      await waitForIdle(ctx, agent)
+      const call = events(agent)
+        .filter(event => event.type === 'assistant/message')
+        .flatMap(event => event.data.message.content)
+        .find(block => block.type === 'tool-call')
+      if (call?.type !== 'tool-call') throw new Error('missing replayed tool call')
+      return call.id
+    }
+
+    const recorded = await run('stable-id-recorded')
+    const replayed = await run('stable-id-replayed')
+    expect(recorded).toBe(CallId('call_00000000000000010000000000000001_0'))
+    expect(replayed).toBe(recorded)
   })
 })

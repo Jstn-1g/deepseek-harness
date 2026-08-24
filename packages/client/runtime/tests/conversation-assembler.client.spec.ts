@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
+import { BlockAssembler, CallId } from '@deepseek-ai/dsh-llm'
 import type { SessionEvent } from '@deepseek-ai/dsh-session/types'
 import { ConversationNodeAssembler } from '../src/client/sessions/conversation-assembler.ts'
 import type {
@@ -169,6 +170,66 @@ describe('ConversationNodeAssembler', () => {
     expect([...snapshot?.nodes.values() ?? []].map(value => value.data)).toEqual([
       { callSeq: 1, results: 1 },
       { callSeq: 2, results: 0 },
+    ])
+  })
+
+  it('projects consecutive synthesized tool calls as distinct lifecycle Contexts', () => {
+    const randomUuid = vi.spyOn(globalThis.crypto, 'randomUUID')
+      .mockReturnValueOnce('00000000-0000-4000-8000-000000000011')
+      .mockReturnValueOnce('00000000-0000-4000-8000-000000000012')
+    let firstId: string
+    let secondId: string
+    try {
+      const synthesize = (): string => {
+        const chunks = new BlockAssembler()
+        chunks.push({ type: 'tool-call-delta', index: 0, id: CallId(''), argumentsDelta: '{}' })
+        const block = chunks.blocks()[0]
+        if (block?.type !== 'tool-call') throw new Error('fixture did not assemble a tool call')
+        return String(block.id)
+      }
+      firstId = synthesize()
+      secondId = synthesize()
+    } finally {
+      randomUuid.mockRestore()
+    }
+    expect(firstId).not.toBe(secondId)
+
+    const definition: ConversationNodeDefinition<{ results: number }> = {
+      kind: 'tool',
+      target: 'chat',
+      match: (event) => {
+        if (event.type === 'tool/call') return { id: String(event.data.callId), role: 'start' }
+        if (event.type === 'tool/result') return { id: String(event.data.message.source.callId), role: 'update' }
+        return null
+      },
+      start: () => ({ results: 0 }),
+      update: context => ({ results: context.state.results + 1 }),
+      buildViewNode: context => node(context, context.state),
+    }
+    const assembler = new ConversationNodeAssembler(
+      new TestEventDefinitions([definition]),
+      new TestViewDefinitions([testView()]),
+    )
+    expect(() => {
+      assembler.replaceWindow([
+        input(at(1, 'tool/call', { turn: 1, step: 0, callId: firstId, name: '', arguments: '{}' })),
+        input(at(2, 'tool/result', {
+          turn: 1,
+          step: 0,
+          message: { source: { callId: firstId }, content: [], isError: true },
+        })),
+        input(at(3, 'tool/call', { turn: 1, step: 1, callId: secondId, name: '', arguments: '{}' })),
+        input(at(4, 'tool/result', {
+          turn: 1,
+          step: 1,
+          message: { source: { callId: secondId }, content: [], isError: true },
+        })),
+      ], false)
+      assembler.flush()
+    }).not.toThrow()
+    expect([...chatSnapshot(assembler)?.nodes.values() ?? []].map(value => value.id)).toEqual([
+      firstId,
+      secondId,
     ])
   })
 

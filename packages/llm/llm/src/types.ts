@@ -77,7 +77,7 @@ export interface ImageBlock {
 /** A tool invocation requested by the model. */
 export interface ToolCallBlock {
   type: 'tool-call'
-  /** Provider-issued call id; correlates with the matching tool result. */
+  /** Provider-issued or adapter-synthesized call id; correlates with the matching tool result. */
   id: CallId
   name: string
   /** Raw JSON string as produced by the model. */
