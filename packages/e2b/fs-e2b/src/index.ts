@@ -29,6 +29,7 @@ import type { EntryInfo, Sandbox } from '@deepseek-ai/dsh-e2b'
 
 const VERSION_METADATA_KEY = 'dsh-version'
 const BINARY_SAMPLE_BYTES = 8192
+const UTF8_BOM = [0xef, 0xbb, 0xbf] as const
 const BASE64 = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/
 
 function assertNotAborted(signal: AbortSignal | undefined, operation: string): void {
@@ -48,6 +49,10 @@ function detectsCrlf(value: string): boolean {
 
 function restoreLineEndings(value: string, crlf: boolean): string {
   return crlf ? normalizeLineEndings(value).replaceAll('\n', '\r\n') : value
+}
+
+function hasUtf8Bom(bytes: Uint8Array): boolean {
+  return bytes.length >= UTF8_BOM.length && UTF8_BOM.every((byte, index) => bytes[index] === byte)
 }
 
 function decodeText(bytes: Uint8Array, displayPath: string, binarySampleBytes: number): string {
@@ -419,10 +424,11 @@ export class E2BFileSystem extends FileSystem {
       if (expected !== undefined && entryVersion(existing) !== expected.version) {
         throw new FsError(`cannot edit "${target.displayPath}": file changed since it was read`, 'FS_STALE_VERSION')
       }
-      const raw = await this.readForEdit(target, signal)
-      const before = normalizeLineEndings(raw)
+      const original = await this.readForEdit(target, signal)
+      const before = normalizeLineEndings(original.content)
       const after = literalEdit(before, edit, target.displayPath)
-      const storage = restoreLineEndings(after, detectsCrlf(raw))
+      const restored = restoreLineEndings(after, detectsCrlf(original.content))
+      const storage = original.utf8Bom ? `\uFEFF${restored}` : restored
       const version = await this.writeAtomic(target, storage, existing, false, signal)
       return { version, before, after }
     })
@@ -496,12 +502,12 @@ export class E2BFileSystem extends FileSystem {
     }
   }
 
-  private async readForEdit(target: FsTarget, signal?: AbortSignal): Promise<string> {
+  private async readForEdit(target: FsTarget, signal?: AbortSignal): Promise<{ content: string; utf8Bom: boolean }> {
     try {
       const sandbox = await this.ctx.e2b.getSandbox()
       const bytes = await sandbox.files.read(String(target.targetKey), { format: 'bytes', ...signalOpts(signal) })
       assertNotAborted(signal, 'edit')
-      return decodeText(bytes, target.displayPath, bytes.length)
+      return { content: decodeText(bytes, target.displayPath, bytes.length), utf8Bom: hasUtf8Bom(bytes) }
     } catch (error: unknown) {
       throw mapError(error, 'edit', target.displayPath, signal)
     }

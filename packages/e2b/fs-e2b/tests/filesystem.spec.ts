@@ -716,6 +716,21 @@ describe('E2BFileSystem atomic writes and edits', () => {
     expect(new TextDecoder().decode(remote.nodes.get('/workspace/file.txt')?.data)).toBe('one\r\nTWO\r\nthree\r\n')
   })
 
+  it('preserves a leading UTF-8 BOM while editing text', async () => {
+    const remote = new FakeRemote()
+    const bom = [0xef, 0xbb, 0xbf]
+    remote.file('/workspace/file.cpp', [...bom, ...new TextEncoder().encode('hello world')])
+    const { fs } = await setup(remote)
+    const target = await fs.resolve('file.cpp')
+
+    const outcome = await fs.editText(target, { oldString: 'world', newString: 'there', replaceAll: false })
+
+    expect(outcome).toMatchObject({ before: 'hello world', after: 'hello there' })
+    expect(remote.nodes.get('/workspace/file.cpp')?.data).toEqual(
+      Uint8Array.from([...bom, ...new TextEncoder().encode('hello there')]),
+    )
+  })
+
   it('reports stale and literal-match failures with stable codes', async () => {
     const remote = new FakeRemote()
     remote.file('/workspace/file.txt', 'a a')

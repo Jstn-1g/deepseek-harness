@@ -618,6 +618,18 @@ describe('editText', () => {
     expect(await readFile(join(dir, 'a.txt'), 'utf8')).toBe('a\r\nNEW\r\nb\r\n')
   })
 
+  it('preserves a leading UTF-8 BOM while editing text', async () => {
+    const path = join(dir, 'bom.cpp')
+    const bom = Buffer.from([0xef, 0xbb, 0xbf])
+    await writeFile(path, Buffer.concat([bom, Buffer.from('hello world')]))
+    const target = await fs.resolve('bom.cpp')
+
+    const outcome = await fs.editText(target, { oldString: 'world', newString: 'there', replaceAll: false })
+
+    expect(outcome).toMatchObject({ before: 'hello world', after: 'hello there' })
+    expect(await readFile(path)).toEqual(Buffer.concat([bom, Buffer.from('hello there')]))
+  })
+
   it('checks the stale version BEFORE literal matching', async () => {
     await writeFile(join(dir, 'a.txt'), 'hello world')
     const target = await fs.resolve('a.txt')

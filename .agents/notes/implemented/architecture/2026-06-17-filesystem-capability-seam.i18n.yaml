@@ -2,5 +2,5 @@
 # side as of the last confirmed-consistent state. Both languages carry equal authority;
 # after editing either side, bring the other along and re-record with:
 #   pnpm run verify-translation-pairing --write .agents/notes/implemented/architecture/2026-06-17-filesystem-capability-seam.md
-2026-06-17-filesystem-capability-seam.md: 6265aebf5e7ffdd4ec4dc0083aa55adb34ee78a1
-2026-06-17-filesystem-capability-seam.zh.md: f0f1cb132fe06ebf669f0310f0066f4fdd36ad0b
+2026-06-17-filesystem-capability-seam.md: 71fed02da0d97b13ddcc9f458ecdd0fa9d3875d7
+2026-06-17-filesystem-capability-seam.zh.md: 7e157507aecf708011df783e78d0bdeb9c484ebc

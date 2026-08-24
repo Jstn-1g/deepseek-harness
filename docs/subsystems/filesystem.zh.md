@@ -412,7 +412,8 @@ abstract writeText( target: FsTarget, content: string, expected?: FsWriteIntent,
 /**
  * Atomically edit literal text. When supplied, the version guard is checked
  * before matching so stale content reports `FS_STALE_VERSION`; omission edits
- * the current content without a freshness precondition.
+ * the current content without a freshness precondition. A leading UTF-8 BOM
+ * is excluded from matching and outcome text, then preserved on write-back.
  * @param target - the resolved target to edit.
  * @param edit - the literal search/replace request.
  * @param expected - the version guard; omit for an unconditional edit.
