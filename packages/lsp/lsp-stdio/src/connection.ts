@@ -3,10 +3,10 @@
  * capability. Owns id correlation, outbound requests/notifications, and inbound
  * server→client requests: it answers `workspace/configuration` from static
  * config, and rejects `workspace/applyEdit` (this host never applies edits or
- * runs commands). It caps stderr, surfaces framing/decoder failures as a
- * fatal close, and exposes tree-scoped termination through the handle so the
- * instance owns teardown; group/tree mechanics live in the subprocess
- * Service Provider.
+ * runs commands). It caps stderr, treats protocol-stream and framing/decoder
+ * failures as fatal connection failures, and exposes tree-scoped termination
+ * through the handle so the instance owns teardown; group/tree mechanics live
+ * in the subprocess Service Provider.
  * @module @deepseek-ai/dsh-lsp-stdio/connection
  */
 
@@ -124,10 +124,11 @@ export class LspConnection {
         close()
       })
     })
-    // Child stdin can fail while the process itself remains alive (for example, a server closes fd
-    // 0). Treat that as a fatal connection error so pending requests reject immediately instead of
-    // waiting for a process-close event that may never arrive.
+    // Either protocol pipe can fail while the process itself remains alive (for example, a server
+    // closes fd 0). Treat that as a fatal connection error so pending requests reject immediately
+    // instead of waiting for a process-close event that may never arrive.
     this.stdin.on('error', (error) => { this.fail(error) })
+    this.handle.stdout.on('error', (error) => { this.fail(error) })
     this.handle.stdout.on('data', (chunk: Buffer) => { this.onStdout(chunk) })
   }
 

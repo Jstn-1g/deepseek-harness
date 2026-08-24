@@ -3,6 +3,7 @@ import { fileURLToPath } from 'node:url'
 import { LspConnection } from '@deepseek-ai/dsh-lsp-stdio'
 import type { ConnectionWriter } from '@deepseek-ai/dsh-lsp-stdio/src/connection.ts'
 import { scrubbedParentEnv } from '@deepseek-ai/dsh-subprocess'
+import type { SubprocessHandle } from '@deepseek-ai/dsh-subprocess'
 import { spawnSubprocess } from '@deepseek-ai/dsh-subprocess-local/src/spawn.ts'
 
 const fixtureServer = fileURLToPath(new URL('./fixture-server.ts', import.meta.url))
@@ -144,7 +145,12 @@ describe('LspConnection', () => {
 })
 
 /** Spawn a raw connection running an inline node script as the "server". */
-function connectScript(script: string, maxStderrBytes = 100_000, writer?: ConnectionWriter): LspConnection {
+function connectScript(
+  script: string,
+  maxStderrBytes = 100_000,
+  writer?: ConnectionWriter,
+  onSpawn?: (handle: SubprocessHandle) => void,
+): LspConnection {
   const conn = new LspConnection({
     command: process.execPath,
     args: ['-e', script],
@@ -154,7 +160,11 @@ function connectScript(script: string, maxStderrBytes = 100_000, writer?: Connec
     maxStderrBytes,
     killGraceMs: 3_000,
     configuration: null,
-  }, spawnSubprocess, () => Promise.resolve(null), writer)
+  }, (spec) => {
+    const handle = spawnSubprocess(spec)
+    onSpawn?.(handle)
+    return handle
+  }, () => Promise.resolve(null), writer)
   open.push(conn)
   return conn
 }
@@ -237,6 +247,23 @@ describe('LspConnection edge behavior', () => {
     }
     const conn = connectScript('setInterval(()=>{}, 1000)', 100_000, writer)
     await expect(conn.request('initialize', {})).rejects.toThrow(/fixture stdin failure/)
+  })
+
+  it('contains stdout stream errors and retains the first cause for pending and future requests', async () => {
+    let handle: SubprocessHandle | undefined
+    const conn = connectScript('setInterval(()=>{}, 1000)', 100_000, undefined, (spawned) => { handle = spawned })
+    const stdout = handle?.stdout
+    if (stdout === undefined) throw new Error('fixture subprocess did not expose stdout')
+    const failure = new Error('fixture stdout failure')
+    const pending = conn.request('initialize', {})
+
+    expect(() => { stdout.emit('error', failure) }).not.toThrow()
+    await expect(pending).rejects.toBe(failure)
+    await expect(conn.request('textDocument/hover', {})).rejects.toBe(failure)
+
+    conn.terminate()
+    await conn.closed
+    await expect(conn.request('textDocument/definition', {})).rejects.toBe(failure)
   })
 
   it('ignores a frame that is neither a valid request nor a numeric-id response', async () => {
