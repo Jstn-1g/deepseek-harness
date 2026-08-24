@@ -949,6 +949,9 @@ describe('continuable durability and teardown', () => {
     expect(ctx.agents.get(target.childId)).toBeUndefined()
     expect(ctx.agents.get(grandchild.childId)).toBeUndefined()
     expect(ctx.agents.get(sibling.childId)).toBe(siblingAgent)
+    // Selected release is idempotent once that exact child is no longer resident.
+    await expect(ctx.subagents.drainContinuableChildren(parent, [target.childId]))
+      .resolves.toBeUndefined()
     releaseSibling.resolve(undefined)
     await waitNoActivation(ctx, sibling.childId)
   })
@@ -2068,6 +2071,113 @@ describe('continuable settlement delivery', () => {
     // the window the notice crosses, rather than winning a race against it.
     expect(ownedAtDelivery).toEqual([inner.childId])
     await waitNoActivation(ctx, outer.childId)
+  })
+
+  it('does not wake a selected child when its grandchild settles during disposal', async () => {
+    const releaseChild = Promise.withResolvers<undefined>()
+    const releaseGrandchild = Promise.withResolvers<undefined>()
+    const adapter = new GatedAdapter([
+      { chunks: textResponse('child ready'), gate: releaseChild.promise },
+      { chunks: textResponse('grandchild'), gate: releaseGrandchild.promise },
+      // If the settlement notice wakes the disposing child, it consumes this
+      // entry after the selected child's transaction is already open.
+      { chunks: textResponse('accidental wake') },
+    ])
+    const { ctx, parent } = await setupWith(adapter)
+    parkParent(ctx, parent)
+    const ends: SubagentRunEndInfo[] = []
+    ctx.on('subagent/end', (info) => { ends.push(info) })
+
+    const started = await ctx.subagents.startContinuable(startSpec(parent))
+    await vi.waitFor(() => { expect(adapter.requests).toHaveLength(1) })
+    const child = ctx.agents.get(started.childId)!
+    const grandchild = await ctx.subagents.startContinuable(startSpec(child))
+    await vi.waitFor(() => { expect(adapter.requests).toHaveLength(2) })
+
+    const inject = vi.spyOn(child, 'inject')
+    const wakingFollowup = vi.spyOn(child, 'followup')
+    ctx.on('session/flush', async (session) => {
+      if (session.id !== child.id || wakingFollowup.mock.calls.length === 0) return
+      // A real persistence flush can yield after a waking send but before
+      // terminal capture. Yield until that send enters the adapter and records
+      // its result; an injected notice opens no turn and never enters this wait.
+      await vi.waitFor(() => { expect(adapter.requests).toHaveLength(3) })
+      await child.whenIdle()
+    })
+    const insertedNotices: SessionId[] = []
+    ctx.on('agent/inbox/inserted', ({ agent, message }) => {
+      if (agent === child && message.source.kind === 'subagent-settled') {
+        insertedNotices.push(message.source.senderSessionId)
+      }
+    })
+    const manager = (ctx.subagents as unknown as {
+      continuations: { activations: Map<SessionId, { disposal?: Promise<void> }> }
+    }).continuations
+
+    const drained = ctx.subagents.drainContinuableChildren(parent, [started.childId])
+    expect(manager.activations.get(started.childId)?.disposal).toBeDefined()
+    // Selected release cancels both running turns. Let only the child observe
+    // cancellation and become a quiescent owner; the gated grandchild keeps its
+    // handle resident while the parent's disposal transaction remains open.
+    releaseChild.resolve(undefined)
+    await vi.waitFor(() => {
+      expect(child.status).toBe('idle')
+      expect(ctx.agents.get(started.childId)).toBe(child)
+      expect(adapter.requests).toHaveLength(2)
+    })
+    releaseGrandchild.resolve(undefined)
+    await drained
+    await vi.waitFor(() => { expect(ends).toHaveLength(2) })
+
+    // The notice is still inserted for durable accounting, but it must not wake
+    // an Agent that selected release has already committed to dispose.
+    expect.soft(insertedNotices).toEqual([grandchild.childId])
+    expect.soft(inject).toHaveBeenCalledTimes(1)
+    expect.soft(wakingFollowup).not.toHaveBeenCalled()
+    expect.soft(adapter.requests).toHaveLength(2)
+    expect.soft(ends.find(info => info.id === grandchild.childId)?.stopReason).toBe('aborted')
+    expect.soft(ends.find(info => info.id === started.childId)?.stopReason).toBe('aborted')
+  })
+
+  it('does not suppress a wake for a live parent that only shares a stale Activation id', async () => {
+    const releaseChild = Promise.withResolvers<undefined>()
+    const adapter = new GatedAdapter([
+      { chunks: textResponse('child'), gate: releaseChild.promise },
+      { chunks: textResponse('parent ack') },
+    ])
+    const { ctx, parent } = await setupWith(adapter)
+    const started = await ctx.subagents.startContinuable(startSpec(parent))
+    await vi.waitFor(() => { expect(adapter.requests).toHaveLength(1) })
+    const manager = (ctx.subagents as unknown as {
+      continuations: {
+        activations: Map<SessionId, {
+          handle: { agent: Agent }
+          disposal: Promise<void> | undefined
+        }>
+      }
+    }).continuations
+    const childActivation = manager.activations.get(started.childId)!
+    // Model the stale-map edge during same-session replacement: an installed
+    // disposal under the parent's id belongs to another exact Agent.
+    manager.activations.set(parent.id, { ...childActivation, disposal: Promise.resolve() })
+    const inject = vi.spyOn(parent, 'inject')
+    const wakingFollowup = vi.spyOn(parent, 'followup')
+
+    try {
+      releaseChild.resolve(undefined)
+      await waitNoActivation(ctx, started.childId)
+      // Notification routing has already read the stale entry; remove it before
+      // waiting for the ordinary parent turn and later manager cleanup.
+      manager.activations.delete(parent.id)
+      await parent.whenIdle()
+
+      expect(inject).not.toHaveBeenCalled()
+      expect(wakingFollowup).toHaveBeenCalledTimes(1)
+      expect(adapter.requests.map(request => request.sessionId))
+        .toEqual([started.childId, parent.id])
+    } finally {
+      manager.activations.delete(parent.id)
+    }
   })
 
   it('does not wake a parent whose own teardown already began', async () => {

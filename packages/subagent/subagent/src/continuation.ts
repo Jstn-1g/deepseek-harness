@@ -1450,8 +1450,9 @@ export class SubagentContinuationManager {
    * rolled back before its first acceptance stays silent, since the caller was
    * told that child was not established. A parent that is no longer live is not
    * an error; the child's own Session remains the durable record either way.
-   * A parent whose own lineage is already closing receives the notice without a
-   * wake, because teardown is not a reason to start a turn.
+   * A parent whose own lineage is closing, or whose exact retained Activation
+   * already began disposal, receives the notice without a wake, because
+   * teardown is not a reason to start a turn.
    *
    * Never blocks disposal. A delivery failure is logged and dropped, because
    * retaining a child to retry a notice would pin its whole ancestry in
@@ -1479,16 +1480,22 @@ export class SubagentContinuationManager {
           senderSessionId: activation.childId,
         },
       })
-      // A parent whose own teardown already began must not be woken. Waking is
-      // not a queue operation: `followup()` on a quiescent Agent starts a turn,
-      // and `cancel()` does not arm against a later one, so a notice arriving
-      // during teardown would spend a model request on an Agent its host is
-      // about to dispose — once per tree layer, since each layer's own notice
-      // then wakes the layer above it. Injecting delivers to a parent still
-      // reading its inbox and records the account in the log either way; it
-      // does NOT survive that parent's own disposal, whose `keepInbox: false`
+      // A parent whose own teardown already began must not be woken. A scoped
+      // lineage drain records that cutoff in `closingScopes`; selected-child
+      // release instead opens only the exact retained Activation's disposal.
+      // Waking is not a queue operation: `followup()` on a quiescent Agent
+      // starts a turn, and `cancel()` does not arm against a later one, so a
+      // notice arriving during teardown would spend a model request on an Agent
+      // its host is about to dispose — once per tree layer, since each layer's
+      // own notice then wakes the layer above it. Injecting delivers to a parent
+      // still reading its inbox and records the account in the log either way;
+      // it does NOT survive that parent's own disposal, whose `keepInbox: false`
       // cancel durably clears whatever it never claimed.
-      if (this.closingTeardownFor(parent) !== undefined) {
+      const parentActivation = this.activations.get(parent.id)
+      const parentDisposing = parentActivation !== undefined
+        && parentActivation.handle.agent === parent
+        && parentActivation.disposal !== undefined
+      if (parentDisposing || this.closingTeardownFor(parent) !== undefined) {
         parent.inject(message)
         return
       }
