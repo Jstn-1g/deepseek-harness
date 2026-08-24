@@ -7,7 +7,8 @@
  * are all exercised through the real `confine()` path.
  */
 
-import { mkdtempSync, realpathSync, writeFileSync } from 'node:fs'
+import { spawnSync } from 'node:child_process'
+import { mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it, vi } from 'vitest'
@@ -416,7 +417,7 @@ describe('the windows-acl probe (runner invocation contract)', () => {
     expect(confined.argv[0]).toBe('bwrap')
   }, 30_000)
 
-  it('falls back to the runner source through tsx when the built entry is absent', async () => {
+  it('resolves the source runner tsx hook independently of the child cwd', async () => {
     // The absent entry pins the source-through-tsx arm regardless of build
     // state: on a checkout where build:lib:host has run, the real resolution
     // above takes the built-entry arm instead and would leave this uncovered.
@@ -426,8 +427,23 @@ describe('the windows-acl probe (runner invocation contract)', () => {
       windowsAclRunnerEntry: absentRunnerEntry(),
     })
     const confined = sandbox.confine(['true'], RO)
-    expect(confined.argv.slice(0, 3)).toEqual([process.execPath, '--import', 'tsx/esm'])
-    expect(confined.argv[3]).toMatch(/runner\.ts$/)
+    const isolatedCwd = mkdtempSync(join(tmpdir(), 'dsh-isolated-acl-runner-cwd-'))
+    try {
+      // Run only the TypeScript hook: executing runner.ts would probe native
+      // Windows ACL behavior, while module resolution is the contract here.
+      const launchHook = (hook: string) => spawnSync(process.execPath, [
+        '--import', hook,
+        '--input-type=module', '--eval', '',
+      ], { cwd: isolatedCwd, encoding: 'utf8' })
+      expect(launchHook('tsx/esm').status).not.toBe(0)
+      const imported = launchHook(confined.argv[2]!)
+      expect(imported.error).toBeUndefined()
+      expect(imported.status, imported.stderr).toBe(0)
+      expect(confined.argv.slice(0, 3)).toEqual([process.execPath, '--import', import.meta.resolve('tsx/esm')])
+      expect(confined.argv[3]).toMatch(/runner\.ts$/)
+    } finally {
+      rmSync(isolatedCwd, { recursive: true, force: true })
+    }
   })
 
   it('reads an empty runner invocation as unusable (the probe\'s empty-argv guard)', async () => {
