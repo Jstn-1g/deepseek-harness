@@ -296,6 +296,20 @@ describe('Hero chrome', () => {
 })
 
 describe('ConversationRoot resident composer', () => {
+  it('keeps the message and composer subtree out of browser translation', () => {
+    const b = mount(conversationSnapshot())
+    const root = b.view.container.querySelector('[data-phase]')
+    const conversation = b.view.container.querySelector('[data-conversation-scroll]')
+    const messageView = b.view.getByTestId('view-chat')
+    const textarea = b.view.getByRole('textbox')
+    expect(conversation?.getAttribute('translate')).toBe('no')
+    expect(conversation?.classList.contains('notranslate')).toBe(true)
+    expect(conversation?.contains(messageView)).toBe(true)
+    expect(conversation?.contains(textarea)).toBe(true)
+    expect(root?.getAttribute('translate')).toBeNull()
+    expect(root?.classList.contains('notranslate')).toBe(false)
+  })
+
   it('renders the composer inert with the blocker\u2019s own reason', () => {
     const b = mount(conversationSnapshot(), undefined, undefined, {
       composerBlock: { reason: 'select a model first' },
