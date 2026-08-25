@@ -19,7 +19,7 @@ import type { CodeRuntime } from '@deepseek-ai/dsh-code-runtime'
 // augmentation. The seam stays optional at runtime — see `serviceAsk`.
 import type {} from '@deepseek-ai/dsh-user-approval'
 import type { ToolCallView, ToolResultView } from './presentation.ts'
-import { assertSupportedJsonSchema, validateJsonSchemaValue } from './json-schema.ts'
+import { assertSupportedJsonSchema, isPlainJsonRecord, validateJsonSchemaValue } from './json-schema.ts'
 import type { JsonSchemaNode } from './json-schema.ts'
 import { createRunCodeTool, RUN_CODE_NAME, SDK_SECTION_ORDER } from './code-mode.ts'
 import type { CodeSdkLanguage } from './code-mode.ts'
@@ -538,6 +538,23 @@ function snapshotProjection<T>(toolName: string, projector: 'render' | 'presenta
     if (error instanceof ToolOutputError) throw error
     throw projectionError(toolName, projector, error)
   }
+}
+
+/** Snapshot and validate one renderer result without closing the merge-extensible block vocabulary. */
+function snapshotRenderedContent(toolName: string, candidate: unknown): ContentBlock[] {
+  const detached = snapshotProjection(toolName, 'render', candidate)
+  if (!Array.isArray(detached)) {
+    throw new ToolOutputError(toolName, ['output.render must return an array of content blocks'])
+  }
+  const blocks: unknown[] = detached
+  const invalidIndex = blocks.findIndex(block =>
+    !isPlainJsonRecord(block) || typeof block.type !== 'string')
+  if (invalidIndex !== -1) {
+    throw new ToolOutputError(toolName, [
+      `output.render[${invalidIndex}] must be a content block object with a string type`,
+    ])
+  }
+  return blocks as ContentBlock[]
 }
 
 /** Snapshot one body or policy value into the canonical invalid-output failure class. */
@@ -1801,7 +1818,7 @@ export class ToolRuntime extends Service {
     } catch (error: unknown) {
       throw projectionError(tool.name, 'render', error)
     }
-    const content = snapshotProjection(tool.name, 'render', rendered)
+    const content = snapshotRenderedContent(tool.name, rendered)
     let meta: JsonValue | undefined
     if (exec.parent === undefined && tool.output.presentationMeta !== undefined) {
       let projected: JsonValue

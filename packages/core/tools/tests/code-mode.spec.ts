@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
-import { createUserMessage, CallId  } from '@deepseek-ai/dsh-llm'
+import { createUserMessage, CallId, type ContentBlock } from '@deepseek-ai/dsh-llm'
 import { createScope } from '@deepseek-ai/dsh-scope'
 import type { Scope } from '@deepseek-ai/dsh-scope'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
@@ -950,6 +950,52 @@ describe('the run_code dispatch bridge', () => {
     }
     const result = await runCode(ctx, 'program')
     expect(result.content[0]).toEqual({ type: 'text', text: 'caught: deliberate failure' })
+  })
+
+  it('settles a binding when a tool renderer returns lossless JSON that is not content blocks', async () => {
+    const { ctx, runtime } = await setup({ mode: 'code' })
+    ctx.tools.register(defineTool({
+      name: 'invalid_renderer',
+      description: 'Returns an invalid renderer projection.',
+      parameters: {},
+      output: {
+        schema: { type: 'string' },
+        render: () => 'rendered text' as unknown as ContentBlock[],
+      },
+      execute: async () => 'canonical value',
+    }))
+    const { agent, events } = fakeAgent()
+    runtime.behavior = async (request) => {
+      let timeout: ReturnType<typeof setTimeout> | undefined
+      const outcome = await Promise.race([
+        request.bindings[0]!.functions.invalid_renderer!({})
+          .then(() => 'unexpected success', (error: unknown) =>
+            error instanceof Error ? error.message : String(error)),
+        new Promise<string>((resolve) => {
+          timeout = setTimeout(() => { resolve('binding did not settle') }, 1_000)
+        }),
+      ])
+      if (timeout !== undefined) clearTimeout(timeout)
+      return { logs: [], value: outcome }
+    }
+
+    const result = await runCode(ctx, 'await tools.invalid_renderer({})', { agent })
+
+    expect(result.isError).toBe(false)
+    expect(result.content).toEqual([{
+      type: 'text',
+      text: 'tool "invalid_renderer" returned invalid output: output.render must return an array of content blocks',
+    }])
+    expect(events.filter(event => event.type === 'tool/code-dispatch-start')).toHaveLength(1)
+    expect(events.filter(event => event.type === 'tool/code-dispatch')).toHaveLength(1)
+    expect(events.find(event => event.type === 'tool/code-dispatch')?.data).toMatchObject({
+      name: 'invalid_renderer',
+      isError: true,
+      content: [{
+        type: 'text',
+        text: 'Error: tool "invalid_renderer" returned invalid output: output.render must return an array of content blocks',
+      }],
+    })
   })
 
   it('a throwing tools/code-dispatch-log listener is contained: the original settled content is logged', async () => {

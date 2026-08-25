@@ -339,6 +339,58 @@ describe('ToolRuntime', () => {
     expect(result.error?.info).toEqual({ name: 'ToolOutputError', code: 'INVALID_TOOL_OUTPUT' })
   })
 
+  it.each([
+    ['a non-array', 'rendered text', 'output.render must return an array of content blocks'],
+    ['an invalid block', [null], 'output.render[0] must be a content block object with a string type'],
+  ] as const)('contains output.render returning %s as one failed call', async (_case, rendered, message) => {
+    const ctx = await setup()
+    ctx.tools.register(defineTool({
+      name: 'invalid-rendered-content',
+      description: 'Invalid rendered content.',
+      parameters: {},
+      output: {
+        schema: { type: 'string' },
+        render: () => rendered as unknown as ContentBlock[],
+      },
+      execute: async () => 'canonical value',
+    }))
+
+    const result = await ctx.tools.execute({
+      signal: testToolSignal,
+      callId: CallId('invalid-rendered-content'), name: 'invalid-rendered-content', arguments: {},
+    })
+
+    expect(result.isError).toBe(true)
+    expect(result.error?.message).toContain(message)
+    expect(result.error?.info).toEqual({ name: 'ToolOutputError', code: 'INVALID_TOOL_OUTPUT' })
+    expect('value' in result).toBe(false)
+  })
+
+  it('accepts a merge-extensible renderer block with a string type tag', async () => {
+    const ctx = await setup()
+    ctx.tools.register(defineTool({
+      name: 'extended-rendered-content',
+      description: 'Extended rendered content.',
+      parameters: {},
+      output: {
+        schema: { type: 'string' },
+        render: () => [{ type: 'plugin-content', value: 'rendered' }] as unknown as ContentBlock[],
+      },
+      execute: async () => 'canonical value',
+    }))
+
+    const result = await ctx.tools.execute({
+      signal: testToolSignal,
+      callId: CallId('extended-rendered-content'), name: 'extended-rendered-content', arguments: {},
+    })
+
+    expect(result).toEqual({
+      isError: false,
+      value: 'canonical value',
+      content: [{ type: 'plugin-content', value: 'rendered' }],
+    })
+  })
+
   it('keeps value/meta through content replacement and recomputes both projections after value replacement', async () => {
     const ctx = await setup()
     ctx.tools.register(defineTool({
