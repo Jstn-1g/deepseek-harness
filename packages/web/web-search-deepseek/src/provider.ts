@@ -135,8 +135,9 @@ export function citationSnippets(blocks: readonly ContentBlock[]): Map<string, s
  * Map a DeepSeek Anthropic Messages response to a normalized search result. Walks
  * `web_search_tool_result` blocks for citeable `web_search_result` items, joins each to its
  * citation excerpt as `snippet`, and dedupes by `url` (a `max_uses > 1` request can surface
- * the same URL across searches). The web service owns the final `maxResults` truncation, so
- * `truncated` is always `false` here.
+ * the same URL across searches). Non-empty `text` blocks after the final search-result block
+ * form the generated answer; earlier text is search narration and remains excluded. The web
+ * service owns the final `maxResults` truncation, so `truncated` is always `false` here.
  *
  * @param response - the parsed Messages response body.
  * @returns the normalized result with deduped, snippet-joined sources.
@@ -155,6 +156,15 @@ export function mapAnthropicResponse(response: AnthropicResponse): WebSearchResu
   }
 
   const snippets = citationSnippets(blocks)
+  const lastResultIndex = blocks.findLastIndex(block => block.type === 'web_search_tool_result')
+  const content = blocks
+    .slice(lastResultIndex + 1)
+    .flatMap((block) => {
+      if (block.type !== 'text') return []
+      const text = (block as TextBlock).text ?? ''
+      return [text]
+    })
+    .join('')
   const seen = new Set<string>()
   const sources: WebSearchSource[] = []
   for (const block of resultBlocks) {
@@ -170,7 +180,11 @@ export function mapAnthropicResponse(response: AnthropicResponse): WebSearchResu
       })
     }
   }
-  return { sources, truncated: false }
+  return {
+    ...(content.trim().length > 0 ? { content } : {}),
+    sources,
+    truncated: false,
+  }
 }
 
 /** The DeepSeek-backed search provider; HTTP redirects fail as `WEB_PROVIDER_ERROR`. */

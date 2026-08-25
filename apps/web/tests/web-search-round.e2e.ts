@@ -21,6 +21,7 @@ import { connectFreshWorkspace, newEnglishPage, saveFailureShot } from './suppor
 const SNAPSHOT_DIR = fileURLToPath(new URL('./snapshots/web-search-round', import.meta.url))
 const FIXTURE = fileURLToPath(new URL('./snapshots/web-search-round/session.jsonl', import.meta.url))
 const UI_EXPECTED = fileURLToPath(new URL('./snapshots/web-search-round/ui.expected.md', import.meta.url))
+const TOOL_RESULT_EXPECTED = fileURLToPath(new URL('./snapshots/web-search-round/tool-result.expected.md', import.meta.url))
 const MODE = webSnapshotMode()
 const QUERIES = ['DeepSeek Harness snapshot search', 'DeepSeek Harness multi-query search'] as const
 const PROMPT = `Use web_search once with queries ${JSON.stringify(QUERIES)}. Then reply exactly SEARCH_DONE and stop.`
@@ -49,6 +50,16 @@ function resultTitle(queryIndex: number, ordinal: number): string {
 function resultSnippet(queryIndex: number, ordinal: number): string {
   return `Snapshot search ${queryIndex + 1} excerpt ${ordinal}: the harness replays this source list from a local endpoint.`
 }
+
+/** Provider-generated answer returned after the final native-search result. */
+function resultAnswer(queryIndex: number): string {
+  return `Snapshot answer ${queryIndex + 1}: completed for ${QUERIES[queryIndex]}.`
+}
+
+/** Provider-generated answers after multi-query normalization. */
+const COMBINED_ANSWER = QUERIES
+  .map((query, queryIndex) => `### ${query}\n\n${resultAnswer(queryIndex)}`)
+  .join('\n\n')
 
 /** One provider result's `page_age`, by 1-based provider order (July 2026 days 01..12). */
 function resultPageAge(ordinal: number): string {
@@ -118,6 +129,8 @@ async function startSearchServer(captured: CapturedSearchRequest[]): Promise<{ s
               page_age: resultPageAge(ordinal),
             })),
           },
+          { type: 'text', text: `Snapshot answer ${queryIndex + 1}: ` },
+          { type: 'text', text: `completed for ${QUERIES[queryIndex]}.` },
         ],
       }))
     })
@@ -193,7 +206,7 @@ describe('web e2e: shipped default web search', () => {
     if (MODE === 'record') await recordFixture(scaffold, sessionId, FIXTURE)
   }, 200_000)
 
-  it.skipIf(MODE === 'record')('uses the real provider and persists the capped structured result', () => {
+  it.skipIf(MODE === 'record')('uses the real provider and snapshots the model-visible result', async () => {
     expect(searchRequests).toHaveLength(QUERIES.length)
     for (const query of QUERIES) {
       const request = searchRequests.find(candidate => JSON.stringify(candidate.body).includes(query))
@@ -249,10 +262,14 @@ describe('web e2e: shipped default web search', () => {
     for (const url of DROPPED_SOURCE_URLS) {
       expect(rendered).not.toContain(url)
     }
+    expect(rendered.startsWith(`${COMBINED_ANSWER}\n\nSources:`)).toBe(true)
+    expect(rendered).not.toContain(`Found ${PROVIDER_RESULT_COUNT} sources.`)
     expect(rendered).toContain(
       `(Showing the first ${WEB_SEARCH_MAX_RESULTS} sources. Refine the query for more.)`,
     )
+    await compareOrRefreshGolden(TOOL_RESULT_EXPECTED, rendered, MODE)
     expect(searchResult.data.meta).toMatchObject({
+      answer: COMBINED_ANSWER,
       sources: KEPT_SOURCES,
       truncated: true,
     })
@@ -318,6 +335,6 @@ describe('web e2e: shipped default web search', () => {
   it.skipIf(MODE === 'record')('stayed clean and kept the exact fixture inventory', async () => {
     expect(tripwire.pageErrors).toEqual([])
     expect(tripwire.warnings).toEqual([])
-    await assertFixtureInventory(SNAPSHOT_DIR, ['session.jsonl', 'ui.expected.md'])
+    await assertFixtureInventory(SNAPSHOT_DIR, ['session.jsonl', 'tool-result.expected.md', 'ui.expected.md'])
   })
 })

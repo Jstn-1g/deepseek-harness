@@ -94,6 +94,36 @@ describe('mapAnthropicResponse', () => {
     expect(result.sources).toEqual([{ url: 'https://a.test', title: 'first' }])
   })
 
+  it('preserves the generated answer after the final native search result', () => {
+    const result = mapAnthropicResponse({
+      content: [
+        { type: 'text', text: 'Searching once.' },
+        { type: 'web_search_tool_result', content: [{ type: 'web_search_result', url: 'https://a.test' }] },
+        { type: 'text', text: 'Searching again.' },
+        { type: 'web_search_tool_result', content: [{ type: 'web_search_result', url: 'https://b.test' }] },
+        { type: 'server_tool_use' },
+        { type: 'text', text: 'Final answer, ' },
+        { type: 'text', text: 'continued.' },
+      ],
+    })
+    expect(result).toEqual({
+      content: 'Final answer, continued.',
+      sources: [{ url: 'https://a.test' }, { url: 'https://b.test' }],
+      truncated: false,
+    })
+  })
+
+  it('omits content when the suffix contains only null or whitespace text', () => {
+    const result = mapAnthropicResponse({
+      content: [
+        { type: 'web_search_tool_result', content: [{ type: 'web_search_result', url: 'https://a.test' }] },
+        { type: 'text', text: null },
+        { type: 'text', text: ' \n ' },
+      ],
+    })
+    expect(result).toEqual({ sources: [{ url: 'https://a.test' }], truncated: false })
+  })
+
   it('skips non-result items and items with an empty url', () => {
     const result = mapAnthropicResponse({
       content: [{
