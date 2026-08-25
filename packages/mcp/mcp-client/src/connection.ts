@@ -1,8 +1,9 @@
 /**
  * Connection supervisor: owns the MCP client/transport generations for one
  * plugin instance, keeps the harness tool registry in sync with the live
- * generation, and — when the connection drops — restarts the configured
- * server with bounded exponential backoff.
+ * generation, and — when the connection drops or a stateful HTTP session is
+ * proven invalid — restarts the configured server with bounded exponential
+ * backoff.
  *
  * One outage shares one attempt budget (`maxAttempts` consecutive failed
  * attempts, delays doubling from `initialDelayMs` up to `maxDelayMs`). A
@@ -122,24 +123,18 @@ export interface ConnectionHandle {
  */
 export function startConnection(ctx: Context, config: Config, policy: ResolvedReconnectPolicy): ConnectionHandle {
   const label = `mcp-client(${config.serverName})`
-  const opts: ToolBridgeOptions = {
+  const baseOpts: ToolBridgeOptions = {
     registrationFailure: 'contain',
     serverName: config.serverName,
     toolCallTimeoutMs: config.toolCallTimeoutMs,
   }
-  // The initial sync uses 'throw' when failOnStartupError is configured, so
-  // a registration conflict propagates to the startup-await path. Re-syncs
-  // and reconnect syncs always contain conflicts.
-  const startupOpts: ToolBridgeOptions = config.failOnStartupError
-    ? { ...opts, registrationFailure: 'throw' }
-    : opts
 
   let disposed = false
   /** Current generation: the connecting or connected client; undefined during backoff waits and after final failure. */
   let client: Client | undefined
   /** Close signal paired with {@link client}; captured by dispose before current ownership is cleared. */
   let clientClosed: Promise<void> | undefined
-  /** Live tool registrations owned by this server; only {@link enqueueSync} and dispose swap it. */
+  /** Live registrations owned by this server; swaps occur only under the supervisor's serialized/current-generation fences. */
   let disposers: ToolDisposers = new Map()
   let reconnectTimer: NodeJS.Timeout | undefined
   /** Consecutive failed connection attempts within the current outage. */
@@ -148,6 +143,10 @@ export function startConnection(ctx: Context, config: Config, policy: ResolvedRe
   let connectedAt: number | undefined
   /** The real error from the first connection attempt, for startup-await diagnostics. */
   let firstAttemptError: unknown
+  /** Retirement of an invalid HTTP session; disposal waits for its close barrier. */
+  let retirement: Promise<void> = Promise.resolve()
+  /** The in-flight (or last settled) connection attempt; disposal awaits it for quiescence. */
+  let settling: Promise<void>
 
   /** A generation may act only while it is the current one on a live plugin. */
   const isCurrent = (generation: Client): boolean => !disposed && client === generation
@@ -159,10 +158,21 @@ export function startConnection(ctx: Context, config: Config, policy: ResolvedRe
    * generation and leak another).
    */
   let syncChain: Promise<void> = Promise.resolve()
-  function enqueueSync(generation: Client, syncOpts: ToolBridgeOptions = opts): Promise<void> {
+  function enqueueSync(generation: Client, syncOpts: ToolBridgeOptions): Promise<void> {
     const run = syncChain.then(async () => {
       if (!isCurrent(generation)) return
-      disposers = await syncTools(generation, ctx, syncOpts, disposers)
+      const previous = disposers
+      const next = await syncTools(generation, ctx, syncOpts, previous)
+      if (!isCurrent(generation)) {
+        // If the swap committed immediately before invalidation, its returned
+        // set is not yet in `disposers`; retire it here instead of publishing it.
+        if (next !== previous) {
+          for (const dispose of next.values()) dispose()
+          next.clear()
+        }
+        return
+      }
+      disposers = next
     })
     // The chain tail must survive a failed sync; the enqueuing caller owns reporting.
     syncChain = run.catch(() => {})
@@ -174,7 +184,15 @@ export function startConnection(ctx: Context, config: Config, policy: ResolvedRe
     if (!isCurrent(generation)) return
     client = undefined
     clientClosed = undefined
-    scheduleReconnect()
+    scheduleReconnect('transport-close')
+  }
+
+  /** Withdraw every definition owned by a session that can no longer serve calls. */
+  function withdrawTools(): void {
+    const owned = disposers
+    disposers = new Map()
+    for (const dispose of owned.values()) dispose()
+    owned.clear()
   }
 
   /** Wait for the transport-owned close signal without letting a broken transport wedge teardown forever. */
@@ -189,9 +207,17 @@ export function startConnection(ctx: Context, config: Config, policy: ResolvedRe
     })
   }
 
-  function scheduleReconnect(): void {
+  /** Why one live generation entered the shared bounded reconnect loop. */
+  type ReconnectCause = 'transport-close' | 'session-invalid'
+
+  function scheduleReconnect(cause: ReconnectCause, disconnectedAt = Date.now()): void {
     const lostEstablishedConnection = connectedAt !== undefined
     if (!policy.enabled) {
+      if (cause === 'session-invalid') {
+        connectedAt = undefined
+        ctx.logger.error(`${label}: MCP session is invalid and reconnect is disabled — tools unregistered; reload the plugin or restart the Host to reconnect`)
+        return
+      }
       const message = lostEstablishedConnection
         ? 'connection lost and reconnect is disabled — registered tools will fail until an HMR reload or Host restart'
         : 'connection failed and reconnect is disabled — no tools were registered; reload the plugin or restart the Host to connect'
@@ -200,7 +226,7 @@ export function startConnection(ctx: Context, config: Config, policy: ResolvedRe
     }
     // A connection that stayed up past the stability window (= maxDelayMs, the
     // longest backoff spacing) ended the previous outage: start a fresh budget.
-    if (connectedAt !== undefined && Date.now() - connectedAt >= policy.maxDelayMs) failedAttempts = 0
+    if (connectedAt !== undefined && disconnectedAt - connectedAt >= policy.maxDelayMs) failedAttempts = 0
     connectedAt = undefined
     failedAttempts += 1
     if (failedAttempts > policy.maxAttempts) {
@@ -214,7 +240,9 @@ export function startConnection(ctx: Context, config: Config, policy: ResolvedRe
       return
     }
     const delayMs = Math.min(policy.maxDelayMs, policy.initialDelayMs * 2 ** (failedAttempts - 1))
-    const action = lostEstablishedConnection ? 'connection lost; reconnecting' : 'connection failed; retrying'
+    const action = cause === 'session-invalid'
+      ? 'MCP session invalid; reconnecting'
+      : lostEstablishedConnection ? 'connection lost; reconnecting' : 'connection failed; retrying'
     ctx.logger.warn(`${label}: ${action} in ${delayMs}ms (attempt ${failedAttempts}/${policy.maxAttempts})`)
     reconnectTimer = setTimeout(() => {
       reconnectTimer = undefined
@@ -222,6 +250,30 @@ export function startConnection(ctx: Context, config: Config, policy: ResolvedRe
     }, delayMs)
     // An armed reconnect timer must never hold the process open on its own.
     reconnectTimer.unref()
+  }
+
+  /**
+   * Retire one proven-invalid stateful HTTP session. The synchronous fence and
+   * withdrawal make concurrent/stale call failures idempotent; the asynchronous
+   * close barrier prevents a replacement from overlapping the old generation.
+   */
+  function invalidateSession(generation: Client, closed: Promise<void>): void {
+    if (!isCurrent(generation)) return
+    const disconnectedAt = Date.now()
+    client = undefined
+    clientClosed = undefined
+    withdrawTools()
+    retirement = (async () => {
+      try { await generation.close() } catch { /* transport already gone */ }
+      const quiesced = await waitForClose(closed)
+      if (disposed) return
+      if (!quiesced) {
+        connectedAt = undefined
+        ctx.logger.error(`${label}: invalid session generation did not close within ${GENERATION_CLOSE_TIMEOUT_MS}ms — reconnect stopped to avoid overlapping sessions; reload the plugin or restart the Host to retry`)
+        return
+      }
+      scheduleReconnect('session-invalid', disconnectedAt)
+    })()
   }
 
   /**
@@ -245,6 +297,19 @@ export function startConnection(ctx: Context, config: Config, policy: ResolvedRe
     const hasClosed = (): boolean => closeObserved
     client = generation
     clientClosed = closed.promise
+    const generationOpts: ToolBridgeOptions = {
+      ...baseOpts,
+      isCurrent: () => isCurrent(generation),
+      ...config.transport === 'streamable-http'
+        ? { onSessionInvalid: () => { invalidateSession(generation, closed.promise) } }
+        : {},
+    }
+    // The initial sync uses 'throw' when failOnStartupError is configured, so
+    // a registration conflict propagates to the startup-await path. Re-syncs
+    // and reconnect syncs always contain conflicts.
+    const initialSyncOpts: ToolBridgeOptions = startup && config.failOnStartupError
+      ? { ...generationOpts, registrationFailure: 'throw' }
+      : generationOpts
     generation.onclose = () => {
       closeObserved = true
       closed.resolve()
@@ -260,7 +325,7 @@ export function startConnection(ctx: Context, config: Config, policy: ResolvedRe
         if (!isCurrent(generation)) return
         ctx.logger.info(`${label}: tool list changed, re-syncing`)
         try {
-          await enqueueSync(generation)
+          await enqueueSync(generation, generationOpts)
         } catch (error) {
           // Fetch-phase failure: the previous generation is still registered
           // and `disposers` still owns it — keep serving the last good list.
@@ -275,7 +340,7 @@ export function startConnection(ctx: Context, config: Config, policy: ResolvedRe
         generationDown(generation)
         return
       }
-      await enqueueSync(generation, startup ? startupOpts : opts)
+      await enqueueSync(generation, initialSyncOpts)
     } catch (error) {
       if (firstAttemptError === undefined) firstAttemptError = error
       // Disposal clears current ownership before it closes the generation, so
@@ -304,8 +369,7 @@ export function startConnection(ctx: Context, config: Config, policy: ResolvedRe
     if (failedAttempts > 0) ctx.logger.info(`${label}: reconnected and re-synced tools (attempt ${failedAttempts}/${policy.maxAttempts})`)
   }
 
-  /** The in-flight (or last settled) connection attempt; dispose awaits it for quiescence. */
-  let settling = connectGeneration(true)
+  settling = connectGeneration(true)
 
   // The ready promise settles when the first attempt finishes (regardless of
   // success). If the first attempt fails and reconnect is enabled, the
@@ -343,9 +407,9 @@ export function startConnection(ctx: Context, config: Config, policy: ResolvedRe
       // Quiesce, don't just request it: the in-flight attempt enqueues its
       // sync before settling, so awaiting both leaves `disposers` final.
       await settling
+      await retirement
       await syncChain
-      for (const dispose of disposers.values()) dispose()
-      disposers = new Map()
+      withdrawTools()
     },
   }
 }

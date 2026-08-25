@@ -15,7 +15,8 @@
 import { createHash } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
 import type { Client } from '@modelcontextprotocol/sdk/client/index.js'
-import { ListToolsResultSchema } from '@modelcontextprotocol/sdk/types.js'
+import { StreamableHTTPError } from '@modelcontextprotocol/sdk/client/streamableHttp.js'
+import { ListToolsResultSchema, McpError } from '@modelcontextprotocol/sdk/types.js'
 import { z } from 'zod'
 import type { Context } from '@deepseek-ai/cordis'
 import { isImageAdmissionError } from '@deepseek-ai/dsh-attachment'
@@ -31,6 +32,10 @@ export interface ToolBridgeOptions {
   registrationFailure: 'contain' | 'throw'
   serverName: string
   toolCallTimeoutMs: number
+  /** Whether this exact client generation may still publish a fetched tool list. */
+  isCurrent?: () => boolean
+  /** Synchronous owner hook for an invalid stateful Streamable HTTP session. */
+  onSessionInvalid?: () => void
 }
 
 /** State for one sync generation: the current set of disposers keyed by public name. */
@@ -57,6 +62,12 @@ const HASH_LENGTH = 12
 /** Raw result record: the bridge owns JSON-value validation after transport. */
 const RawCallToolResultSchema = z.record(z.string(), z.unknown())
 
+/** Legacy servers reported an expired session with the SDK's timeout code. */
+const LEGACY_EXPIRED_SESSION_CODE = -32001
+
+/** Exact legacy SDK diagnostic used by stateful servers for a missing session. */
+const LEGACY_EXPIRED_SESSION_MESSAGE = 'MCP error -32001: Unknown or expired MCP session'
+
 /** Raster formats supported by the durable attachment vocabulary. */
 const IMAGE_MEDIA_TYPES: readonly ImageMediaType[] = [
   'image/png',
@@ -76,22 +87,40 @@ function listToolsUncached(client: Client, cursor?: string) {
   )
 }
 
+/** Whether one rejected HTTP tool call proves its stateful session is gone. */
+function isInvalidHttpSession(client: Client, error: unknown): boolean {
+  return (error instanceof StreamableHTTPError
+      && error.code === 404
+      && client.transport?.sessionId !== undefined)
+    || (error instanceof McpError
+      && error.code === LEGACY_EXPIRED_SESSION_CODE
+      && error.message === LEGACY_EXPIRED_SESSION_MESSAGE)
+}
+
 /** Call without the SDK pre-validating an output schema the bridge may not support. */
-function callToolUncached(
+async function callToolUncached(
   client: Client,
   rawName: string,
   args: Record<string, unknown>,
   exec: ToolExecution,
   opts: ToolBridgeOptions,
 ) {
-  return client.request(
-    { method: 'tools/call', params: { name: rawName, arguments: args } },
-    RawCallToolResultSchema,
-    {
-      signal: exec.signal,
-      timeout: opts.toolCallTimeoutMs,
-    },
-  )
+  try {
+    return await client.request(
+      { method: 'tools/call', params: { name: rawName, arguments: args } },
+      RawCallToolResultSchema,
+      {
+        signal: exec.signal,
+        timeout: opts.toolCallTimeoutMs,
+      },
+    )
+  } catch (error) {
+    if (opts.onSessionInvalid !== undefined && isInvalidHttpSession(client, error)) {
+      try { opts.onSessionInvalid() } catch { /* never mask the original protocol failure */ }
+    }
+    // Preserve the exact failed call for ToolRuntime; recovery never replays it.
+    throw error
+  }
 }
 
 /**
@@ -174,7 +203,11 @@ export async function syncTools(
   } while (cursor)
 
   // Phase 2: swap generations.
+  // A connection invalidated while pagination was in flight must not publish
+  // a tool list from its now-dead session.
+  if (opts.isCurrent?.() === false) return previous
   for (const dispose of previous.values()) dispose()
+  previous.clear()
   const disposers: ToolDisposers = new Map()
   try {
     for (const [publicName, definition] of definitions) {

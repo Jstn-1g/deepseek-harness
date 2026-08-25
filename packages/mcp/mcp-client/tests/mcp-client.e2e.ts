@@ -561,3 +561,162 @@ describe('streamable-http — in-process MCP server', () => {
     for (const auth of seenAuth) expect(auth).toBe('Bearer e2e-test-token')
   })
 })
+
+describe('streamable-http — expired stateful session recovery', () => {
+  interface StatefulGeneration {
+    server: McpServer
+    transport: StreamableHTTPServerTransport
+  }
+
+  let ctx: Context
+  let httpServer: Server
+  let baseUrl: string
+  let generationCount = 0
+  let expiredSession: string | undefined
+  let expiredPosts = 0
+  const sessions = new Map<string, StatefulGeneration>()
+  const generations: StatefulGeneration[] = []
+  const toolCalls = new Map<number, number>()
+
+  /** Return one normalized session header from Node's string-or-array shape. */
+  function sessionHeader(req: IncomingMessage): string | undefined {
+    const value = req.headers['mcp-session-id']
+    return Array.isArray(value) ? value[0] : value
+  }
+
+  /** Emit the stateful transport's protocol-defined response for an unknown session. */
+  function rejectExpiredSession(res: ServerResponse): void {
+    res.writeHead(404, { 'content-type': 'application/json' })
+    res.end(JSON.stringify({
+      jsonrpc: '2.0',
+      error: { code: -32001, message: 'Session not found' },
+      id: null,
+    }))
+  }
+
+  /** Create one fresh stateful server/transport pair for an Initialize request. */
+  async function createStatefulGeneration(): Promise<StatefulGeneration> {
+    const generation = ++generationCount
+    const sessionId = `stateful-session-${generation}`
+    const server = new McpServer(
+      { name: `stateful-fixture-${generation}`, version: '1.0.0' },
+      { capabilities: { tools: {} } },
+    )
+    server.registerTool(`probe_v${generation}`, {
+      description: `Probe stateful generation ${generation}.`,
+      inputSchema: {},
+    }, async () => {
+      toolCalls.set(generation, (toolCalls.get(generation) ?? 0) + 1)
+      return { content: [{ type: 'text', text: `generation-${generation}` }] }
+    })
+    const transport = new StreamableHTTPServerTransport({
+      sessionIdGenerator: () => sessionId,
+      enableJsonResponse: true,
+      onsessioninitialized: (id) => { sessions.set(id, stateful) },
+    })
+    const stateful = { server, transport }
+    generations.push(stateful)
+    await server.connect(transport as Transport)
+    return stateful
+  }
+
+  async function handleStatefulRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    const sessionId = sessionHeader(req)
+    if (sessionId !== undefined) {
+      if (req.method === 'POST' && sessionId === expiredSession) {
+        expiredSession = undefined
+        sessions.delete(sessionId)
+        expiredPosts += 1
+        rejectExpiredSession(res)
+        return
+      }
+      const stateful = sessions.get(sessionId)
+      if (stateful === undefined) {
+        rejectExpiredSession(res)
+        return
+      }
+      await stateful.transport.handleRequest(req, res)
+      return
+    }
+    if (req.method !== 'POST') {
+      res.writeHead(405).end()
+      return
+    }
+    const stateful = await createStatefulGeneration()
+    await stateful.transport.handleRequest(req, res)
+  }
+
+  beforeAll(async () => {
+    httpServer = createServer((req, res) => {
+      handleStatefulRequest(req, res).catch((error: unknown) => {
+        if (!res.headersSent) res.writeHead(500).end(String(error))
+      })
+    })
+    const listening: PromiseWithResolvers<void> = Promise.withResolvers()
+    httpServer.listen(0, '127.0.0.1', listening.resolve)
+    await listening.promise
+    const address = httpServer.address()
+    if (address === null || typeof address === 'string') throw new Error(`expected a TCP AddressInfo, got ${String(address)}`)
+    baseUrl = `http://127.0.0.1:${address.port}/mcp`
+
+    ctx = await mountRegistry()
+    await apply(ctx, {
+      transport: 'streamable-http',
+      serverName: 'stateful',
+      url: baseUrl,
+      headers: {},
+      toolCallTimeoutMs: 15_000,
+      failOnStartupError: true,
+      reconnect: { initialDelayMs: 20, maxDelayMs: 200, maxAttempts: 5 },
+    })
+  }, 30_000)
+
+  afterAll(async () => {
+    if (ctx) await ctx.fiber.dispose()
+    await Promise.allSettled(generations.flatMap(({ server, transport }) => [transport.close(), server.close()]))
+    const closed: PromiseWithResolvers<void> = Promise.withResolvers()
+    httpServer.close(() => { closed.resolve() })
+    await closed.promise
+  })
+
+  it('reinitializes, rediscovers, and serves only a later explicit call after expiry', async () => {
+    expect(generationCount).toBe(1)
+    expect(sessions.size).toBe(1)
+    expect(ctx.tools.get('mcp__stateful__probe_v1')).toBeDefined()
+
+    const before = await ctx.tools.execute({
+      signal: testToolSignal,
+      callId: nextCallId(), name: 'mcp__stateful__probe_v1', arguments: {},
+    })
+    expect(before.isError).toBe(false)
+    expect(textOf(before.content[0])).toBe('generation-1')
+    expect(toolCalls.get(1)).toBe(1)
+
+    expiredSession = sessions.keys().next().value
+    if (expiredSession === undefined) throw new Error('expected active stateful session')
+    const failed = await ctx.tools.execute({
+      signal: testToolSignal,
+      callId: nextCallId(), name: 'mcp__stateful__probe_v1', arguments: {},
+    })
+    expect(failed.isError).toBe(true)
+    expect(expiredPosts).toBe(1)
+    // The triggering call never reached generation 1 and was not replayed.
+    expect(toolCalls.get(1)).toBe(1)
+
+    await vi.waitFor(() => {
+      expect(generationCount).toBe(2)
+      expect(ctx.tools.get('mcp__stateful__probe_v1')).toBeUndefined()
+      expect(ctx.tools.get('mcp__stateful__probe_v2')).toBeDefined()
+    }, { timeout: 10_000, interval: 20 })
+    expect(toolCalls.get(2)).toBeUndefined()
+
+    const recovered = await ctx.tools.execute({
+      signal: testToolSignal,
+      callId: nextCallId(), name: 'mcp__stateful__probe_v2', arguments: {},
+    })
+    expect(recovered.isError).toBe(false)
+    expect(textOf(recovered.content[0])).toBe('generation-2')
+    expect(toolCalls.get(2)).toBe(1)
+    expect(generationCount).toBe(2)
+  }, 30_000)
+})

@@ -84,6 +84,9 @@ const PRODUCT_SUBAGENT_BOTH_CONFIG = fileURLToPath(new URL('../product-subagent-
 const PRODUCT_SUBAGENT_RESULT_DIAGNOSTIC_CONFIG = fileURLToPath(
   new URL('../subagent-result-diagnostic.cordis.yml', import.meta.url),
 )
+const MCP_EXPIRED_SESSION_CONFIG = fileURLToPath(
+  new URL('./fixtures/mcp-expired-session.cordis.yml', import.meta.url),
+)
 const FS_DIFF_BOUND_CONFIG = fileURLToPath(new URL('./fs-diff-bound.cordis.yml', import.meta.url))
 const SNAPSHOTS_DIR = join(dirname(fileURLToPath(import.meta.url)), 'snapshots')
 const PACKED_CHUNKS_SOURCE = 'hook-cc-pretool-deny'
@@ -902,6 +905,248 @@ it('pins native DeepSeek Files offload and inline fallback in assembled requests
       { type: 'text', text: ', then use read_image on red.png and reply with DONE.' },
     ])
   } finally {
+    await new Promise<void>(resolve => server.close(() => { resolve() }))
+  }
+}, 45_000)
+
+it('withdraws an expired MCP session before the next assembled model request', async () => {
+  const providerRequests: Record<string, unknown>[] = []
+  const mcpRequests: Array<{ method: string; sessionId?: string }> = []
+  const sessionId = 'snapshot-expired-session'
+  const mcpListed: PromiseWithResolvers<void> = Promise.withResolvers()
+
+  const toolNames = (request: Record<string, unknown>): string[] => {
+    if (!Array.isArray(request.tools)) return []
+    return request.tools.flatMap((entry: unknown) => {
+      if (entry === null || typeof entry !== 'object') return []
+      const definition = (entry as { function?: unknown }).function
+      if (definition === null || typeof definition !== 'object') return []
+      const name = (definition as { name?: unknown }).name
+      return typeof name === 'string' ? [name] : []
+    })
+  }
+
+  const server = createServer((request: IncomingMessage, response: ServerResponse) => {
+    const chunks: Buffer[] = []
+    request.on('data', (chunk: Buffer) => { chunks.push(chunk) })
+    request.on('end', () => {
+      try {
+        const url = new URL(request.url ?? '/', 'http://localhost')
+        const body = Buffer.concat(chunks).toString('utf8')
+        if (url.pathname === '/chat/completions') {
+          providerRequests.push(JSON.parse(body) as Record<string, unknown>)
+          const events = providerRequests.length === 1
+            ? [
+              'data: {"choices":[{"delta":{"role":"assistant","content":""},"index":0,"finish_reason":null}]}',
+              'data: {"choices":[{"delta":{"content":"READY"},"index":0,"finish_reason":null}]}',
+              'data: {"choices":[{"delta":{},"index":0,"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":1}}',
+              'data: [DONE]',
+              '',
+            ]
+            : providerRequests.length === 2
+              ? [
+                'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"expired-mcp-call","type":"function","function":{"name":"mcp__expired__probe","arguments":"{}"}}]},"index":0,"finish_reason":null}]}',
+                'data: {"choices":[{"delta":{},"index":0,"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":3,"completion_tokens":1}}',
+                'data: [DONE]',
+                '',
+              ]
+              : [
+                'data: {"choices":[{"delta":{"role":"assistant","content":""},"index":0,"finish_reason":null}]}',
+                'data: {"choices":[{"delta":{"content":"DONE"},"index":0,"finish_reason":null}]}',
+                'data: {"choices":[{"delta":{},"index":0,"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":1}}',
+                'data: [DONE]',
+                '',
+              ]
+          const send = () => {
+            response.writeHead(200, { 'content-type': 'text/event-stream' })
+            response.end(events.join('\n\n'))
+          }
+          if (providerRequests.length === 1) {
+            void mcpListed.promise.then(() => { setImmediate(send) })
+          } else {
+            send()
+          }
+          return
+        }
+
+        if (url.pathname !== '/mcp') {
+          response.writeHead(404).end()
+          return
+        }
+        if (request.method === 'GET') {
+          response.writeHead(405).end()
+          return
+        }
+        if (request.method === 'DELETE') {
+          response.writeHead(200).end()
+          return
+        }
+        if (request.method !== 'POST') {
+          response.writeHead(405).end()
+          return
+        }
+
+        const message = JSON.parse(body) as {
+          id?: string | number
+          method?: string
+          params?: { protocolVersion?: string }
+        }
+        if (message.method === undefined) {
+          response.writeHead(400).end()
+          return
+        }
+        const rawSession = request.headers['mcp-session-id']
+        const requestSession = Array.isArray(rawSession) ? rawSession[0] : rawSession
+        mcpRequests.push({
+          method: message.method,
+          ...requestSession === undefined ? {} : { sessionId: requestSession },
+        })
+
+        if (message.method === 'initialize') {
+          response.writeHead(200, {
+            'content-type': 'application/json',
+            'mcp-session-id': sessionId,
+          }).end(JSON.stringify({
+            jsonrpc: '2.0',
+            id: message.id,
+            result: {
+              protocolVersion: message.params?.protocolVersion ?? '2025-06-18',
+              capabilities: { tools: {} },
+              serverInfo: { name: 'expired-session-snapshot', version: '1.0.0' },
+            },
+          }))
+          return
+        }
+        if (requestSession !== sessionId) {
+          response.writeHead(404, { 'content-type': 'application/json' }).end(JSON.stringify({
+            jsonrpc: '2.0',
+            error: { code: -32001, message: 'Session not found' },
+            id: null,
+          }))
+          return
+        }
+        if (message.method === 'notifications/initialized') {
+          response.writeHead(202).end()
+          return
+        }
+        if (message.method === 'tools/list') {
+          response.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({
+            jsonrpc: '2.0',
+            id: message.id,
+            result: {
+              tools: [{
+                name: 'probe',
+                description: 'Probe the current stateful MCP session.',
+                inputSchema: { type: 'object', properties: {} },
+              }],
+            },
+          }), () => { mcpListed.resolve() })
+          return
+        }
+        if (message.method === 'tools/call') {
+          response.writeHead(404, { 'content-type': 'application/json' }).end(JSON.stringify({
+            jsonrpc: '2.0',
+            error: { code: -32001, message: 'Session not found' },
+            id: null,
+          }))
+          return
+        }
+        response.writeHead(400).end()
+      } catch (error: unknown) {
+        if (!response.headersSent) response.writeHead(500, { 'content-type': 'text/plain' })
+        response.end(String(error))
+      }
+    })
+  })
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+  const address = server.address()
+  if (address === null || typeof address === 'string') throw new Error('expired-session snapshot server has no port')
+
+  const input: InputScript = {
+    steps: [
+      { op: 'initialize' },
+      { op: 'newSession' },
+      { op: 'prompt', text: 'Reply with READY.' },
+      {
+        op: 'prompt',
+        text: 'Call mcp__expired__probe exactly once. After it fails, reply with DONE and do not call another tool.',
+      },
+    ],
+  }
+
+  try {
+    const result = await runScenario(input, {
+      agent: AGENT,
+      mode: 'record',
+      configPath: MCP_EXPIRED_SESSION_CONFIG,
+      fixtureFile: join(SNAPSHOTS_DIR, 'tool-call-turn', 'session.jsonl'),
+      env: {
+        DSH_SNAPSHOT_API_KEY: 'snapshot-key',
+        DSH_SNAPSHOT_BASE_URL: `http://127.0.0.1:${address.port}`,
+        DSH_SNAPSHOT_MCP_URL: `http://127.0.0.1:${address.port}/mcp`,
+      },
+    })
+    expect(result.stderr).toBe('')
+    expect(providerRequests).toHaveLength(3)
+
+    const initialTools = toolNames(providerRequests[1] as Record<string, unknown>)
+    const afterFailureTools = toolNames(providerRequests[2] as Record<string, unknown>)
+    expect(initialTools.filter(name => name.startsWith('mcp__expired__')))
+      .toEqual(['mcp__expired__probe'])
+    expect(afterFailureTools).toEqual(initialTools.filter(name => name !== 'mcp__expired__probe'))
+    expect(afterFailureTools.filter(name => name.startsWith('mcp__expired__'))).toEqual([])
+
+    const followupMessages = providerRequests[2]?.messages
+    if (!Array.isArray(followupMessages)) throw new Error('expired-session follow-up request has no messages')
+    let failedAssistantCallCount = 0
+    for (const message of followupMessages as unknown[]) {
+      if (message === null || typeof message !== 'object') continue
+      const calls = (message as { tool_calls?: unknown }).tool_calls
+      if (!Array.isArray(calls)) continue
+      for (const call of calls as unknown[]) {
+        if (
+          call !== null
+          && typeof call === 'object'
+          && (call as { id?: unknown }).id === 'expired-mcp-call'
+        ) failedAssistantCallCount += 1
+      }
+    }
+    expect(failedAssistantCallCount).toBe(1)
+    expect(followupMessages.filter((message: unknown) => (
+      message !== null
+      && typeof message === 'object'
+      && (message as { tool_call_id?: unknown }).tool_call_id === 'expired-mcp-call'
+    ))).toEqual([{
+      role: 'tool',
+      tool_call_id: 'expired-mcp-call',
+      content: 'Error: Streamable HTTP error: Error POSTing to endpoint: '
+        + '{"jsonrpc":"2.0","error":{"code":-32001,"message":"Session not found"},"id":null}',
+    }])
+
+    expect(mcpRequests).toEqual([
+      { method: 'initialize' },
+      { method: 'notifications/initialized', sessionId },
+      { method: 'tools/list', sessionId },
+      { method: 'tools/call', sessionId },
+    ])
+
+    const primary = result.sessionLogs[0]
+    if (primary === undefined) throw new Error('expired-session snapshot did not persist its primary log')
+    const requestHeaders = parseSessionLog(primary.content).filter(event => event.type === 'request/header')
+    expect(requestHeaders[0]?.data.reason).toBe('initial')
+    expect(requestHeaders.slice(1).map(event => event.data.reason))
+      .toEqual(requestHeaders.slice(1).map(() => 'change'))
+    const loggedToolNames = requestHeaders.map(event => (
+      event.data.header.tools?.map(tool => tool.name) ?? []
+    ))
+    const loggedMcpTools = loggedToolNames.map(names => names.filter(name => name.startsWith('mcp__expired__')))
+    const advertisedIndex = loggedMcpTools.findIndex(names => names.length > 0)
+    expect(advertisedIndex).toBeGreaterThanOrEqual(0)
+    expect(loggedMcpTools[advertisedIndex]).toEqual(['mcp__expired__probe'])
+    expect(loggedMcpTools.slice(advertisedIndex + 1)).toContainEqual([])
+    expect(loggedMcpTools.at(-1)).toEqual([])
+  } finally {
+    server.closeAllConnections()
     await new Promise<void>(resolve => server.close(() => { resolve() }))
   }
 }, 45_000)

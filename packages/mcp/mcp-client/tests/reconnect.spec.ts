@@ -5,6 +5,7 @@
  * Isolated file so vi.mock of the MCP SDK doesn't pollute other test suites.
  */
 import { describe, expect, it, vi, beforeEach } from 'vitest'
+import { McpError } from '@modelcontextprotocol/sdk/types.js'
 import { Context } from '@deepseek-ai/cordis'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import ToolRuntime from '@deepseek-ai/dsh-tools'
@@ -15,7 +16,10 @@ import type { Config } from '@deepseek-ai/dsh-mcp-client'
 
 // vi.mock factories are hoisted above every import/const, so the mock fns and
 // class must be created inside vi.hoisted to exist when the factories run.
-const { mockConnect, mockClose, mockListTools, mockCallTool, mockSetNotificationHandler, MockClient, instances } = vi.hoisted(() => {
+const {
+  mockConnect, mockClose, mockListTools, mockCallTool, mockSetNotificationHandler,
+  MockClient, MockStreamableHTTPError, instances,
+} = vi.hoisted(() => {
   const mockConnect = vi.fn<() => Promise<void>>()
   const mockClose = vi.fn<() => Promise<void>>()
   const mockListTools = vi.fn<(_params?: Record<string, unknown>) => Promise<unknown>>()
@@ -23,25 +27,29 @@ const { mockConnect, mockClose, mockListTools, mockCallTool, mockSetNotification
     _params?: Record<string, unknown>, _compatibilitySchema?: unknown, _options?: unknown,
   ) => Promise<unknown>>()
   const mockSetNotificationHandler = vi.fn()
-  const mockRequest = vi.fn(async (
-    request: { method: string; params?: Record<string, unknown> },
-    _schema: unknown,
-    options?: unknown,
-  ): Promise<unknown> => {
-    if (request.method === 'tools/list') return await mockListTools(request.params)
-    if (request.method === 'tools/call') return await mockCallTool(request.params, undefined, options)
-    throw new Error(`unexpected MCP request: ${request.method}`)
-  })
+  class MockStreamableHTTPError extends Error {
+    constructor(readonly code: number | undefined, message: string | undefined) {
+      super(`Streamable HTTP error: ${message ?? ''}`)
+    }
+  }
   class MockClient {
     onclose: (() => void) | undefined
     connect = mockConnect
     close = mockClose
-    request = mockRequest
+    request = vi.fn(async (
+      request: { method: string; params?: Record<string, unknown> },
+      _schema: unknown,
+      options?: unknown,
+    ): Promise<unknown> => {
+      if (request.method === 'tools/list') return await mockListTools.call(this, request.params)
+      if (request.method === 'tools/call') return await mockCallTool.call(this, request.params, undefined, options)
+      throw new Error(`unexpected MCP request: ${request.method}`)
+    })
     setNotificationHandler = mockSetNotificationHandler
     constructor() { instances.push(this) }
   }
   const instances: MockClient[] = []
-  return { mockConnect, mockClose, mockListTools, mockCallTool, mockSetNotificationHandler, MockClient, instances }
+  return { mockConnect, mockClose, mockListTools, mockCallTool, mockSetNotificationHandler, MockClient, MockStreamableHTTPError, instances }
 })
 
 vi.mock('@modelcontextprotocol/sdk/client/index.js', () => ({
@@ -54,6 +62,7 @@ vi.mock('@modelcontextprotocol/sdk/client/stdio.js', () => ({
 
 vi.mock('@modelcontextprotocol/sdk/client/streamableHttp.js', () => ({
   StreamableHTTPClientTransport: vi.fn(),
+  StreamableHTTPError: MockStreamableHTTPError,
 }))
 
 // vi.mock is hoisted above static imports, so the modules under test see the
@@ -100,6 +109,18 @@ function stdioConfig(reconnect?: Config['reconnect']): Config {
     args: [],
     env: {},
     cwd: '',
+    toolCallTimeoutMs: 60_000,
+    failOnStartupError: false,
+    ...reconnect === undefined ? {} : { reconnect },
+  }
+}
+
+function httpConfig(reconnect?: Config['reconnect']): Config {
+  return {
+    transport: 'streamable-http',
+    serverName: 'srv',
+    url: 'https://mcp.invalid.test/',
+    headers: {},
     toolCallTimeoutMs: 60_000,
     failOnStartupError: false,
     ...reconnect === undefined ? {} : { reconnect },
@@ -168,6 +189,250 @@ describe('reconnect supervisor', () => {
     instances[0]!.onclose?.()
     await sleep(30)
     expect(instances).toHaveLength(2)
+  })
+
+  it('collapses concurrent expired-session failures into one replacement without replaying either call', async () => {
+    const { warns, infos } = captureLogs(ctx)
+    await apply(ctx, httpConfig({ initialDelayMs: 20, maxDelayMs: 80, maxAttempts: 5 }))
+    await vi.waitFor(() => { expect(ctx.tools.get('mcp__srv__remote')).toBeDefined() })
+
+    const calls: PromiseWithResolvers<unknown> = Promise.withResolvers()
+    mockCallTool.mockImplementation(() => calls.promise)
+    const first = ctx.tools.execute({
+      signal: testToolSignal,
+      callId: nextCallId(), name: 'mcp__srv__remote', arguments: { call: 1 },
+    })
+    const second = ctx.tools.execute({
+      signal: testToolSignal,
+      callId: nextCallId(), name: 'mcp__srv__remote', arguments: { call: 2 },
+    })
+    await vi.waitFor(() => { expect(mockCallTool).toHaveBeenCalledTimes(2) })
+    mockListTools.mockResolvedValue(listing('revived'))
+    const expired = new McpError(-32001, 'Unknown or expired MCP session')
+    calls.reject(expired)
+
+    const [firstResult, secondResult] = await Promise.all([first, second])
+    expect(firstResult.isError).toBe(true)
+    expect(secondResult.isError).toBe(true)
+    expect(mockCallTool).toHaveBeenCalledTimes(2)
+    await vi.waitFor(() => { expect(ctx.tools.get('mcp__srv__remote')).toBeUndefined() })
+    await vi.waitFor(() => { expect(ctx.tools.get('mcp__srv__revived')).toBeDefined() })
+
+    expect(instances).toHaveLength(2)
+    expect(mockConnect).toHaveBeenCalledTimes(2)
+    expect(mockClose.mock.contexts.filter(owner => owner === instances[0])).toHaveLength(1)
+    expect(warns.filter(line => line.includes('MCP session invalid; reconnecting'))).toHaveLength(1)
+    expect(infos.filter(line => line.includes('reconnected and re-synced tools'))).toHaveLength(1)
+
+    mockCallTool.mockResolvedValue({ content: [{ type: 'text', text: 'recovered' }] })
+    const recovered = await ctx.tools.execute({
+      signal: testToolSignal,
+      callId: nextCallId(), name: 'mcp__srv__revived', arguments: {},
+    })
+    expect(recovered.isError).toBe(false)
+    expect(mockCallTool).toHaveBeenCalledTimes(3)
+    expect(mockCallTool.mock.contexts.at(-1)).toBe(instances[1])
+  })
+
+  it('ignores a late expired-session failure from the replaced generation', async () => {
+    await apply(ctx, httpConfig({ initialDelayMs: 2, maxDelayMs: 20, maxAttempts: 5 }))
+    await vi.waitFor(() => { expect(ctx.tools.get('mcp__srv__remote')).toBeDefined() })
+
+    const firstGate: PromiseWithResolvers<unknown> = Promise.withResolvers()
+    const staleGate: PromiseWithResolvers<unknown> = Promise.withResolvers()
+    mockCallTool
+      .mockImplementationOnce(() => firstGate.promise)
+      .mockImplementationOnce(() => staleGate.promise)
+    const first = ctx.tools.execute({
+      signal: testToolSignal,
+      callId: nextCallId(), name: 'mcp__srv__remote', arguments: { call: 1 },
+    })
+    const stale = ctx.tools.execute({
+      signal: testToolSignal,
+      callId: nextCallId(), name: 'mcp__srv__remote', arguments: { call: 2 },
+    })
+    await vi.waitFor(() => { expect(mockCallTool).toHaveBeenCalledTimes(2) })
+    firstGate.reject(new McpError(-32001, 'Unknown or expired MCP session'))
+    await first
+    await vi.waitFor(() => { expect(instances).toHaveLength(2) })
+    await vi.waitFor(() => { expect(ctx.tools.get('mcp__srv__remote')).toBeDefined() })
+
+    staleGate.reject(new McpError(-32001, 'Unknown or expired MCP session'))
+    await stale
+    await sleep(30)
+
+    expect(instances).toHaveLength(2)
+    expect(mockClose.mock.contexts.filter(owner => owner === instances[1])).toHaveLength(0)
+    expect(ctx.tools.get('mcp__srv__remote')).toBeDefined()
+  })
+
+  it('does not publish a stale list fetched while its HTTP session is being invalidated', async () => {
+    await apply(ctx, httpConfig({ initialDelayMs: 2, maxDelayMs: 20, maxAttempts: 5 }))
+    await vi.waitFor(() => { expect(ctx.tools.get('mcp__srv__remote')).toBeDefined() })
+
+    const staleList: PromiseWithResolvers<unknown> = Promise.withResolvers()
+    const currentList: PromiseWithResolvers<unknown> = Promise.withResolvers()
+    mockListTools
+      .mockImplementationOnce(() => staleList.promise)
+      .mockImplementationOnce(() => currentList.promise)
+    const handler = mockSetNotificationHandler.mock.calls[0]![1] as () => Promise<void>
+    const resync = handler()
+    await vi.waitFor(() => { expect(mockListTools).toHaveBeenCalledTimes(2) })
+
+    mockCallTool.mockRejectedValue(new McpError(-32001, 'Unknown or expired MCP session'))
+    const failed = await ctx.tools.execute({
+      signal: testToolSignal,
+      callId: nextCallId(), name: 'mcp__srv__remote', arguments: {},
+    })
+    expect(failed.isError).toBe(true)
+    expect(ctx.tools.get('mcp__srv__remote')).toBeUndefined()
+    await vi.waitFor(() => { expect(instances).toHaveLength(2) })
+
+    staleList.resolve(listing('stale'))
+    await resync
+    expect(ctx.tools.get('mcp__srv__stale')).toBeUndefined()
+    expect(ctx.tools.get('mcp__srv__remote')).toBeUndefined()
+
+    currentList.resolve(listing('current'))
+    await vi.waitFor(() => { expect(ctx.tools.get('mcp__srv__current')).toBeDefined() })
+    expect(ctx.tools.get('mcp__srv__stale')).toBeUndefined()
+  })
+
+  it('removes a replacement list when its generation closes during the registry swap', async () => {
+    await apply(ctx, httpConfig({ initialDelayMs: 60_000, maxDelayMs: 60_000, maxAttempts: 5 }))
+    await vi.waitFor(() => { expect(ctx.tools.get('mcp__srv__remote')).toBeDefined() })
+
+    const register = ctx.tools.register.bind(ctx.tools)
+    vi.spyOn(ctx.tools, 'register').mockImplementation((definition) => {
+      const dispose = register(definition)
+      if (definition.name === 'mcp__srv__replacement') instances[0]!.onclose?.()
+      return dispose
+    })
+    mockListTools.mockResolvedValue(listing('replacement'))
+    const handler = mockSetNotificationHandler.mock.calls[0]![1] as () => Promise<void>
+    await handler()
+
+    expect(ctx.tools.get('mcp__srv__remote')).toBeUndefined()
+    expect(ctx.tools.get('mcp__srv__replacement')).toBeUndefined()
+    await ctx.fiber.dispose()
+  })
+
+  it('lets disposal take ownership while an invalid session waits for its close signal', async () => {
+    mockClose.mockResolvedValue(undefined)
+    await apply(ctx, httpConfig({ initialDelayMs: 2, maxDelayMs: 8, maxAttempts: 5 }))
+    await vi.waitFor(() => { expect(ctx.tools.get('mcp__srv__remote')).toBeDefined() })
+    mockCallTool.mockRejectedValue(new McpError(-32001, 'Unknown or expired MCP session'))
+
+    await ctx.tools.execute({
+      signal: testToolSignal,
+      callId: nextCallId(), name: 'mcp__srv__remote', arguments: {},
+    })
+    expect(ctx.tools.get('mcp__srv__remote')).toBeUndefined()
+    const disposing = ctx.fiber.dispose()
+    instances[0]!.onclose?.()
+    await disposing
+    await sleep(20)
+
+    expect(instances).toHaveLength(1)
+  })
+
+  it('removes invalid-session tools and requires manual recovery when reconnect is disabled', async () => {
+    const { errors } = captureLogs(ctx)
+    await apply(ctx, httpConfig({ enabled: false }))
+    await vi.waitFor(() => { expect(ctx.tools.get('mcp__srv__remote')).toBeDefined() })
+    mockCallTool.mockRejectedValue(new McpError(-32001, 'Unknown or expired MCP session'))
+
+    const failed = await ctx.tools.execute({
+      signal: testToolSignal,
+      callId: nextCallId(), name: 'mcp__srv__remote', arguments: {},
+    })
+    expect(failed.isError).toBe(true)
+    await vi.waitFor(() => { expect(ctx.tools.get('mcp__srv__remote')).toBeUndefined() })
+    await sleep(20)
+
+    expect(instances).toHaveLength(1)
+    expect(mockConnect).toHaveBeenCalledTimes(1)
+    expect(errors.some(line => line.includes('session is invalid and reconnect is disabled — tools unregistered'))).toBe(true)
+  })
+
+  it('fails closed when an invalid session generation never reports that it closed', async () => {
+    vi.useFakeTimers()
+    try {
+      const { errors } = captureLogs(ctx)
+      mockClose.mockResolvedValue(undefined)
+      await apply(ctx, httpConfig({ initialDelayMs: 2, maxDelayMs: 8, maxAttempts: 2 }))
+      expect(ctx.tools.get('mcp__srv__remote')).toBeDefined()
+      mockCallTool.mockRejectedValue(new McpError(-32001, 'Unknown or expired MCP session'))
+
+      const failed = await ctx.tools.execute({
+        signal: testToolSignal,
+        callId: nextCallId(), name: 'mcp__srv__remote', arguments: {},
+      })
+      expect(failed.isError).toBe(true)
+      expect(ctx.tools.get('mcp__srv__remote')).toBeUndefined()
+      await vi.advanceTimersByTimeAsync(5_000)
+
+      expect(instances).toHaveLength(1)
+      expect(errors.some(line => line.includes('invalid session generation did not close within 5000ms'))).toBe(true)
+      instances[0]!.onclose?.()
+      await vi.advanceTimersByTimeAsync(100)
+      expect(instances).toHaveLength(1)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('charges session expiry to its observation time rather than laundering the budget through close latency', async () => {
+    vi.useFakeTimers()
+    try {
+      const { errors } = captureLogs(ctx)
+      await apply(ctx, httpConfig({ initialDelayMs: 2, maxDelayMs: 100, maxAttempts: 1 }))
+      expect(ctx.tools.get('mcp__srv__remote')).toBeDefined()
+      mockCallTool.mockRejectedValue(new McpError(-32001, 'Unknown or expired MCP session'))
+
+      await ctx.tools.execute({
+        signal: testToolSignal,
+        callId: nextCallId(), name: 'mcp__srv__remote', arguments: {},
+      })
+      await vi.advanceTimersByTimeAsync(2)
+      expect(instances).toHaveLength(2)
+      expect(ctx.tools.get('mcp__srv__remote')).toBeDefined()
+
+      // Generation 2 expires inside the 100ms stability window, but its close
+      // proof is deliberately delayed until after that window has elapsed.
+      mockClose.mockResolvedValue(undefined)
+      await vi.advanceTimersByTimeAsync(10)
+      await ctx.tools.execute({
+        signal: testToolSignal,
+        callId: nextCallId(), name: 'mcp__srv__remote', arguments: {},
+      })
+      await vi.advanceTimersByTimeAsync(200)
+      instances[1]!.onclose?.()
+      await vi.advanceTimersByTimeAsync(0)
+
+      expect(errors.some(line => line.includes('giving up after 1 consecutive failed reconnect attempts'))).toBe(true)
+      await vi.advanceTimersByTimeAsync(1_000)
+      expect(instances).toHaveLength(2)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('does not apply HTTP session recovery to an exact-looking stdio tool failure', async () => {
+    await apply(ctx, stdioConfig({ initialDelayMs: 2, maxDelayMs: 8, maxAttempts: 2 }))
+    await vi.waitFor(() => { expect(ctx.tools.get('mcp__srv__remote')).toBeDefined() })
+    mockCallTool.mockRejectedValue(new McpError(-32001, 'Unknown or expired MCP session'))
+
+    const failed = await ctx.tools.execute({
+      signal: testToolSignal,
+      callId: nextCallId(), name: 'mcp__srv__remote', arguments: {},
+    })
+    expect(failed.isError).toBe(true)
+    await sleep(20)
+
+    expect(instances).toHaveLength(1)
+    expect(mockClose).not.toHaveBeenCalled()
+    expect(ctx.tools.get('mcp__srv__remote')).toBeDefined()
   })
 
   it('stops at the failure cap, unregisters the tools, and reports final failure', async () => {

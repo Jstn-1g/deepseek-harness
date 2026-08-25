@@ -1,6 +1,8 @@
 import { describe, expect, it, vi, beforeEach } from 'vitest'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
+import { StreamableHTTPError } from '@modelcontextprotocol/sdk/client/streamableHttp.js'
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js'
+import { McpError } from '@modelcontextprotocol/sdk/types.js'
 import { Context } from '@deepseek-ai/cordis'
 import AttachmentStore, { AttachmentError, AttachmentId } from '@deepseek-ai/dsh-attachment'
 import type { ImageAttachmentLimits, ImageAttachmentRef, SaveImageAttachment, StoredImageAttachment } from '@deepseek-ai/dsh-attachment'
@@ -42,6 +44,7 @@ function createMockClient(tools: MockTool[], callResult: MockCallResult = { cont
     _options?: unknown,
   ): Promise<Record<string, unknown>> => ({ ...callResult }))
   return {
+    transport: { sessionId: undefined as string | undefined },
     listTools,
     callTool,
     request: vi.fn(async (
@@ -390,6 +393,93 @@ describe('tool execution', () => {
 
   beforeEach(async () => {
     ctx = await mountRegistry()
+  })
+
+  it('reports an exact legacy expired-session rejection once and rethrows the same error without replay', async () => {
+    const client = createMockClient([{ name: 'expires', inputSchema: { type: 'object' } }])
+    const expired = new McpError(-32001, 'Unknown or expired MCP session')
+    client.callTool.mockRejectedValue(expired)
+    const onSessionInvalid = vi.fn()
+    await syncTools(client as never, ctx, { ...defaultOpts, onSessionInvalid }, new Map())
+    const definition = ctx.tools.get('mcp__srv__expires')
+    if (definition === undefined) throw new Error('expected registered MCP tool')
+
+    await expect(definition.execute({}, {
+      signal: testToolSignal,
+      callId: CallId('expired-direct'),
+    } as never)).rejects.toBe(expired)
+
+    expect(onSessionInvalid).toHaveBeenCalledTimes(1)
+    expect(client.callTool).toHaveBeenCalledTimes(1)
+  })
+
+  it('recognizes exact session-loss rejections but not status, code, or text lookalikes', async () => {
+    const sessionBody = '{"error":{"code":-32001,"message":"Session not found"}}'
+    const cases: Array<{ name: string; failure: Error; invalidates: boolean; sessionId?: string }> = [
+      { name: 'http-stateful', failure: new StreamableHTTPError(404, 'Error POSTing to endpoint: Not Found'), invalidates: true, sessionId: 'session-1' },
+      { name: 'http-stateless', failure: new StreamableHTTPError(404, `Error POSTing to endpoint: ${sessionBody}`), invalidates: false },
+      { name: 'legacy-session', failure: new McpError(-32001, 'Session not found'), invalidates: false },
+      { name: 'legacy-case', failure: new McpError(-32001, 'unknown or expired MCP session'), invalidates: false },
+      { name: 'legacy-period', failure: new McpError(-32001, 'Unknown or expired MCP session.'), invalidates: false },
+      { name: 'http-401', failure: new StreamableHTTPError(401, `Error POSTing to endpoint: ${sessionBody}`), invalidates: false, sessionId: 'session-1' },
+      { name: 'http-500', failure: new StreamableHTTPError(500, `Error POSTing to endpoint: ${sessionBody}`), invalidates: false, sessionId: 'session-1' },
+      { name: 'timeout', failure: new McpError(-32001, 'Request timed out'), invalidates: false },
+      { name: 'wrong-code', failure: new McpError(-32603, 'Unknown or expired MCP session'), invalidates: false },
+      { name: 'embedded', failure: new McpError(-32001, 'Proxy says Unknown or expired MCP session; retry later'), invalidates: false },
+      { name: 'generic', failure: new Error('MCP error -32001: Unknown or expired MCP session'), invalidates: false },
+    ]
+    for (const testCase of cases) {
+      const client = createMockClient([{ name: testCase.name, inputSchema: { type: 'object' } }])
+      client.transport.sessionId = testCase.sessionId
+      client.callTool.mockRejectedValue(testCase.failure)
+      const onSessionInvalid = vi.fn()
+      await syncTools(client as never, ctx, {
+        ...defaultOpts,
+        serverName: testCase.name,
+        onSessionInvalid,
+      }, new Map())
+      const definition = ctx.tools.get(`mcp__${testCase.name}__${testCase.name}`)
+      if (definition === undefined) throw new Error('expected registered MCP tool')
+      await expect(definition.execute({}, {
+        signal: testToolSignal,
+        callId: CallId(`classifier-${testCase.name}`),
+      } as never)).rejects.toBe(testCase.failure)
+      expect(onSessionInvalid).toHaveBeenCalledTimes(testCase.invalidates ? 1 : 0)
+    }
+
+    const payloadClient = createMockClient(
+      [{ name: 'payload', inputSchema: { type: 'object' } }],
+      { content: [{ type: 'text', text: 'Unknown or expired MCP session' }], isError: true },
+    )
+    const onPayloadInvalid = vi.fn()
+    await syncTools(payloadClient as never, ctx, {
+      ...defaultOpts,
+      serverName: 'payload',
+      onSessionInvalid: onPayloadInvalid,
+    }, new Map())
+    const payload = await ctx.tools.execute({
+      signal: testToolSignal,
+      callId: CallId('payload-error'), name: 'mcp__payload__payload', arguments: {},
+    })
+    expect(payload.isError).toBe(true)
+    expect(onPayloadInvalid).not.toHaveBeenCalled()
+  })
+
+  it('preserves the protocol rejection when the invalid-session owner hook throws', async () => {
+    const client = createMockClient([{ name: 'hook', inputSchema: { type: 'object' } }])
+    const expired = new McpError(-32001, 'Unknown or expired MCP session')
+    client.callTool.mockRejectedValue(expired)
+    await syncTools(client as never, ctx, {
+      ...defaultOpts,
+      onSessionInvalid: () => { throw new Error('owner hook failed') },
+    }, new Map())
+    const definition = ctx.tools.get('mcp__srv__hook')
+    if (definition === undefined) throw new Error('expected registered MCP tool')
+
+    await expect(definition.execute({}, {
+      signal: testToolSignal,
+      callId: CallId('throwing-hook'),
+    } as never)).rejects.toBe(expired)
   })
 
   it('calls MCP callTool with the RAW name and returns text content', async () => {
