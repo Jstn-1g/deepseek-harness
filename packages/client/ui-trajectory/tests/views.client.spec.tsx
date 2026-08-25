@@ -656,7 +656,7 @@ describe('timeline projection', () => {
       expect(span?.getAttribute('data-assistant-timing')).toBe('true')
       expect(span?.style.getPropertyValue('--trajectory-assistant-ttft')).toBe('25%')
 
-      fireEvent.mouseEnter(span as HTMLElement)
+      fireEvent.pointerEnter(span as HTMLElement, { pointerType: 'mouse' })
       act(() => { vi.advanceTimersByTime(499) })
       expect(view.container.querySelector('[role="tooltip"]')).toBeNull()
       act(() => { vi.advanceTimersByTime(1) })
@@ -687,9 +687,18 @@ describe('timeline projection', () => {
     const plot = screen.getByLabelText('Timeline overview; drag horizontally to focus events')
     fireEvent.pointerMove(plot, { clientX: 50, pointerId: 1 })
     expect(view.container.querySelector('[data-timeline-hover-line]')).toBeTruthy()
-    fireEvent.pointerEnter(boundary)
+    fireEvent.pointerEnter(boundary, { pointerType: 'mouse' })
     expect(view.container.querySelector('[data-timeline-hover-line]')).toBeNull()
-    fireEvent.focus(boundary)
+    const originalMatches = Object.getOwnPropertyDescriptor(Element.prototype, 'matches')?.value as Element['matches']
+    const matches = vi.spyOn(Element.prototype, 'matches').mockImplementation(function (this: Element, selector) {
+      if (this === boundary && selector === ':focus-visible') return true
+      return originalMatches.call(this, selector)
+    })
+    try {
+      fireEvent.focus(boundary)
+    } finally {
+      matches.mockRestore()
+    }
     expect(screen.getByRole('tooltip').textContent)
       .toContain('Click to load earlier history')
     fireEvent.click(boundary)

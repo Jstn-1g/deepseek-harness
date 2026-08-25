@@ -1,4 +1,4 @@
-// Hover/focus label bubble (figma tooltip pill: dark plate, white text).
+// Pointer-hover/keyboard-focus label bubble (figma tooltip pill: dark plate, white text).
 // TODO: interaction is a placeholder (horizontal overflow clamps and a
 // vertical collision flips the bubble to the other side, but there is no
 // arrow) — visuals and behavior get a proper pass later.
@@ -9,7 +9,7 @@
 // without a portal.
 
 import { cloneElement, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
-import type { FocusEventHandler, MouseEventHandler, MutableRefObject, ReactElement, Ref } from 'react'
+import type { FocusEventHandler, MutableRefObject, PointerEventHandler, ReactElement, Ref } from 'react'
 import css from './Tooltip.module.css'
 
 /** Bubble placement relative to the anchor. */
@@ -18,8 +18,8 @@ export type TooltipSide = 'right' | 'bottom' | 'top'
 /** Props Tooltip injects into its anchor child; the child's own handlers are chained ahead of the tooltip's. */
 interface AnchorProps {
   ref?: Ref<HTMLElement> | undefined
-  onMouseEnter?: MouseEventHandler | undefined
-  onMouseLeave?: MouseEventHandler | undefined
+  onPointerEnter?: PointerEventHandler | undefined
+  onPointerLeave?: PointerEventHandler | undefined
   onFocus?: FocusEventHandler | undefined
   onBlur?: FocusEventHandler | undefined
 }
@@ -27,10 +27,10 @@ interface AnchorProps {
 type TooltipLabel = string | (() => string)
 
 /**
- * Attach a hover/focus tooltip to an anchor element.
+ * Attach a pointer-hover/keyboard-focus tooltip to an anchor element.
  * @param props.label - bubble text, or a resolver evaluated only while the bubble is visible.
  * @param props.side - placement relative to the anchor (default 'right').
- * @param props.delayMs - hover delay in milliseconds; keyboard focus remains immediate.
+ * @param props.delayMs - non-touch pointer-hover delay in milliseconds; keyboard focus remains immediate.
  * @param props.disabled - suppress the bubble while true; the anchor renders identically so
  * toggling never remounts it (which would cut its CSS transitions).
  * @param props.maxWidth - bubble width cap in pixels, for labels long enough that the default
@@ -96,8 +96,8 @@ export function Tooltip({ label, side = 'right', delayMs = 0, disabled = false, 
     return () => { window.removeEventListener('resize', fit) }
   }, [placement, pos, resolvedLabel, side])
   const showTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
-  // Hover and focus are independent triggers: the bubble hides only after
-  // BOTH clear (hovering away from a focused anchor must not drop it).
+  // Pointer hover and keyboard-visible focus are independent triggers: blur
+  // keeps a hovered bubble, while pointer leave deliberately hides at once.
   const triggers = useRef({ hover: false, focus: false })
 
   // Disabling mid-hover (e.g. clicking a rail control expands the sidebar)
@@ -147,9 +147,32 @@ export function Tooltip({ label, side = 'right', delayMs = 0, disabled = false, 
     <>
       {cloneElement(children, {
         ref: mergedRef,
-        onMouseEnter: (e) => { children.props.onMouseEnter?.(e); triggers.current.hover = true; showAfterHoverDelay() },
-        onMouseLeave: (e) => { children.props.onMouseLeave?.(e); triggers.current.hover = false; cancelShow(); setPos(null) },
-        onFocus: (e) => { children.props.onFocus?.(e); triggers.current.focus = true; cancelShow(); show() },
+        onPointerEnter: (e) => {
+          children.props.onPointerEnter?.(e)
+          if (e.pointerType === 'touch') {
+            cancelShow()
+            triggers.current = { hover: false, focus: false }
+            setPos(null)
+            return
+          }
+          triggers.current.hover = true
+          showAfterHoverDelay()
+        },
+        onPointerLeave: (e) => {
+          children.props.onPointerLeave?.(e)
+          if (e.pointerType === 'touch') return
+          triggers.current.hover = false
+          cancelShow()
+          setPos(null)
+        },
+        onFocus: (e) => {
+          children.props.onFocus?.(e)
+          const focusVisible = e.currentTarget.matches(':focus-visible')
+          triggers.current.focus = focusVisible
+          if (!focusVisible) return
+          cancelShow()
+          show()
+        },
         onBlur: (e) => { children.props.onBlur?.(e); triggers.current.focus = false; hide() },
       })}
       {pos !== null && (
