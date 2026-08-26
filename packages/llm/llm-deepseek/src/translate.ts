@@ -2,7 +2,8 @@
  * Translate DeepSeek SSE payloads with one stateful harness block per content, reasoning, or tool
  * call index. An empty initial reasoning delta does not open a block. Finish reason and the latest
  * usage are deferred until `[DONE]`, covering both finish-attached and trailing usage-only shapes
- * while ensuring no chunk follows `finish`.
+ * while ensuring no chunk follows `finish`. Explicit null tool-call identity fields are absent
+ * continuations and do not erase an id or name received for the same wire index.
  *
  * Translate DeepSeek wire chunks into the harness `StreamChunk` protocol.
  * @module dsh-llm-deepseek/translate
@@ -156,8 +157,8 @@ export async function* translate(payloads: AsyncIterable<string>): AsyncGenerato
           toolBlocks.set(call.index, block)
           yield { type: 'block-start', index: block.index, blockType: 'tool-call' }
         }
-        if (call.id !== undefined) block.callId = call.id
-        if (call.function?.name !== undefined) block.name = call.function.name
+        if (call.id != null) block.callId = call.id
+        if (call.function?.name != null) block.name = call.function.name
         const fragment = call.function?.arguments ?? ''
         block.text += fragment
         yield {

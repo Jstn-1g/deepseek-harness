@@ -906,6 +906,86 @@ it('pins native DeepSeek Files offload and inline fallback in assembled requests
   }
 }, 45_000)
 
+it('preserves explicit-null DeepSeek tool-call identity through the assembled application', async () => {
+  const requests: Array<{ messages?: unknown }> = []
+  const server = createServer((request: IncomingMessage, response: ServerResponse) => {
+    const chunks: Buffer[] = []
+    request.on('data', (chunk: Buffer) => { chunks.push(chunk) })
+    request.on('end', () => {
+      if (request.url !== '/chat/completions') {
+        response.writeHead(404).end()
+        return
+      }
+      requests.push(JSON.parse(Buffer.concat(chunks).toString('utf8')) as { messages?: unknown })
+      response.writeHead(200, { 'content-type': 'text/event-stream', connection: 'close' })
+      const events = requests.length === 1
+        ? [
+          'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_null_continuation","type":"function","function":{"name":"read","arguments":"{\\"file_path\\""}}]},"index":0,"finish_reason":null}]}',
+          'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":null,"type":"function","function":{"name":null,"arguments":":\\"greeting.txt\\"}"}}]},"index":0,"finish_reason":null}]}',
+          'data: {"choices":[{"delta":{},"index":0,"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":3,"completion_tokens":1}}',
+          'data: [DONE]',
+          '',
+        ]
+        : [
+          'data: {"choices":[{"delta":{"content":"DONE"},"index":0,"finish_reason":null}]}',
+          'data: {"choices":[{"delta":{},"index":0,"finish_reason":"stop"}],"usage":{"prompt_tokens":4,"completion_tokens":1}}',
+          'data: [DONE]',
+          '',
+        ]
+      response.end(events.join('\n\n'))
+    })
+  })
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+  const address = server.address()
+  if (address === null || typeof address === 'string') throw new Error('null-identity snapshot server has no port')
+
+  const input: InputScript = {
+    steps: [
+      { op: 'initialize' },
+      { op: 'newSession' },
+      { op: 'prompt', text: 'Read greeting.txt once, then reply with DONE.' },
+    ],
+  }
+  try {
+    const result = await runScenario(input, {
+      agent: AGENT,
+      mode: 'record',
+      configPath: IMAGE_OFFLOAD_CONFIG,
+      fixtureFile: join(SNAPSHOTS_DIR, 'fs-read', 'session.jsonl'),
+      workspaceDir: join(SNAPSHOTS_DIR, 'fs-read', 'workspace'),
+      env: {
+        DSH_SNAPSHOT_API_KEY: 'snapshot-null-identity-key',
+        DSH_SNAPSHOT_BASE_URL: `http://127.0.0.1:${address.port}`,
+      },
+    })
+    expect(result.stderr).toBe('')
+    expect(requests).toHaveLength(2)
+
+    type ProviderMessage = {
+      role?: string
+      tool_call_id?: string
+      tool_calls?: Array<{ id?: string; function?: { name?: string; arguments?: string } }>
+    }
+    const followup = requests[1]?.messages as ProviderMessage[] | undefined
+    const assistant = followup?.findLast(message => message.role === 'assistant' && message.tool_calls !== undefined)
+    const tool = followup?.findLast(message => message.role === 'tool')
+    expect(assistant?.tool_calls?.[0]).toEqual({
+      id: 'call_null_continuation',
+      type: 'function',
+      function: { name: 'read', arguments: '{"file_path":"greeting.txt"}' },
+    })
+    expect(tool?.tool_call_id).toBe('call_null_continuation')
+
+    type DurableEvent = { type?: string; data?: { callId?: string; message?: { source?: { callId?: string } } } }
+    const durable = parseSessionLog(result.sessionLogs[0]?.content ?? '') as DurableEvent[]
+    expect(durable.find(event => event.type === 'tool/call')?.data?.callId).toBe('call_null_continuation')
+    expect(durable.find(event => event.type === 'tool/result')?.data?.message?.source?.callId)
+      .toBe('call_null_continuation')
+  } finally {
+    await new Promise<void>(resolve => server.close(() => { resolve() }))
+  }
+})
+
 it('packed ACP fixture retains every chunk row kind without changing the logical session', () => {
   const source = fixtureText(PACKED_CHUNKS_SOURCE)
   const packedText = fixtureText('packed-chunks')
