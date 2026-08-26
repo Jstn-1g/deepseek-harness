@@ -425,6 +425,7 @@ export const LINK_MAP: Readonly<Record<string, string>> = {
   SubagentReportOptions: 'subagent.md',
   SubagentRun: 'subagent.md',
   SubagentRuntime: 'subagent.md',
+  SubagentPendingFollowup: 'subagent.md',
   SubagentStartRequest: 'subagent.md',
   AssembleContext: 'system-prompt.md',
   PromptContext: 'system-prompt.md',

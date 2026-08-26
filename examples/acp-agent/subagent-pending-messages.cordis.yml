@@ -1,0 +1,11 @@
+# Snapshot-focused pending-message control overlay. The fixture maps stable
+# authored ids to one real continuable child's live inbox and fences child work
+# until the parent has listed, canceled, and relisted its queued follow-ups.
+- id: base
+  name: '@deepseek-ai/cordis-plugin-include'
+  config:
+    path: ./cordis.yml
+    patches:
+      - insert:
+          - id: subagent-pending-messages
+            name: './tests/fixtures/subagent-pending-messages.ts'

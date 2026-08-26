@@ -1,0 +1,26 @@
+{
+  "steps": [
+    {
+      "op": "initialize"
+    },
+    {
+      "op": "newSession"
+    },
+    {
+      "op": "prompt",
+      "text": "Follow these steps exactly, then stop. 1. Start one background subagent with description 'Pending control child' and prompt 'Reply with exactly CHILD_READY.'. 2. Send it the message 'CANCEL_ME'. 3. Send it the message 'KEEP_ME'. 4. Call list_pending_messages for that child with offset 0 and limit 1. 5. Cancel the listed message by its message id. 6. Call list_pending_messages again for that child. 7. Reply with the single word DONE. Do not call any other tool."
+    },
+    {
+      "op": "waitForSubagentTurnEnd",
+      "child": 1,
+      "minimumTurn": 2
+    },
+    {
+      "op": "waitForTurnStart",
+      "minimumTurn": 2
+    },
+    {
+      "op": "waitForTurnEnd"
+    }
+  ]
+}

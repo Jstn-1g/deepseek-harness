@@ -59,6 +59,7 @@ import type {
   ContinuableStartSpec,
   SubagentFollowupOptions,
   SubagentInterruptAuthority,
+  SubagentPendingFollowup,
   SubagentReportOptions,
 } from './continuation.ts'
 import SubagentActivationSetupRegistry from './activation-setup-registry.ts'
@@ -116,6 +117,7 @@ export type {
   CoordinatorMessageSource,
   SubagentFollowupOptions,
   SubagentInterruptAuthority,
+  SubagentPendingFollowup,
   SubagentReportDelivery,
   SubagentReportMessageSource,
   SubagentReportOptions,
@@ -235,6 +237,35 @@ export class SubagentRuntime extends Service {
     options: SubagentFollowupOptions,
   ): Promise<MessageId> {
     return this.requireContinuations().followup(parent, childId, content, options)
+  }
+
+  /**
+   * Snapshot coordinator follow-ups this exact live direct parent sent through
+   * {@link followup} and that remain in the child's `next-turn` inbox. The read
+   * neither exposes child-local input nor materializes a cold child.
+   * @param parent - exact live direct parent authorizing the snapshot.
+   * @param childId - durable child session id.
+   * @returns parent-authored pending follow-ups in FIFO order.
+   * @throws when continuation services are unavailable or parent authority fails.
+   */
+  listPendingFollowups(parent: Agent, childId: SessionId): readonly SubagentPendingFollowup[] {
+    return this.requireContinuations().listPendingFollowups(parent, childId)
+  }
+
+  /**
+   * Cancel one coordinator follow-up only while it remains pending in the exact
+   * live direct child's `next-turn` inbox. A claim that wins first makes this a
+   * `false` no-op on a live child; this operation never interrupts active work
+   * or cold-resumes a child, and an absent child fails as uninspectable rather
+   * than claiming its persisted queue is empty.
+   * @param parent - exact live direct parent authorizing cancellation.
+   * @param childId - durable child session id.
+   * @param messageId - accepted follow-up identity to cancel.
+   * @returns whether the follow-up was still pending and removed.
+   * @throws when continuation services are unavailable or parent authority fails.
+   */
+  cancelPendingFollowup(parent: Agent, childId: SessionId, messageId: MessageId): boolean {
+    return this.requireContinuations().cancelPendingFollowup(parent, childId, messageId)
   }
 
   /**

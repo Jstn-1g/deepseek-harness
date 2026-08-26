@@ -135,6 +135,19 @@ function followup(
   })
 }
 
+/** Deliver the exact coordinator relay produced by the model-facing send_message tool. */
+function coordinatorFollowup(
+  ctx: Context,
+  parent: Agent,
+  childId: SessionId,
+  content: ReturnType<typeof message>,
+) {
+  return ctx.subagents.followup(parent, childId, content, {
+    source: { kind: 'coordinator', form: 'relay', senderSessionId: parent.id },
+    signal: testSignal,
+  })
+}
+
 /**
  * Exercise manager-wide teardown through the package-private owner rather than
  * adding the irreversible operation to the public service contract.
@@ -689,6 +702,198 @@ describe('SubagentRuntime.followup residency routing', () => {
     await waitNoActivation(ctx, started.childId)
     const loaded = await ctx.sessionPersistence.load(started.childId)
     expect(hasUserText(loaded.events, 'raced')).toBe(true)
+  })
+})
+
+describe('SubagentRuntime pending follow-up control', () => {
+  it('lists and durably cancels only this direct parent\'s queued coordinator follow-ups', async () => {
+    const releaseFirst = Promise.withResolvers<undefined>()
+    const adapter = new GatedAdapter([
+      { chunks: textResponse('first'), gate: releaseFirst.promise },
+      { chunks: textResponse('kept') },
+      { chunks: textResponse('foreign') },
+    ])
+    const { ctx, parent } = await setupWith(adapter)
+    parkParent(ctx, parent)
+    const started = await ctx.subagents.startContinuable(startSpec(parent))
+    await vi.waitFor(() => { expect(adapter.requests).toHaveLength(1) })
+    const child = ctx.agents.get(started.childId)!
+    const cancelledId = await coordinatorFollowup(ctx, parent, started.childId, message('stale request'))
+    const keptId = await coordinatorFollowup(ctx, parent, started.childId, message('current request'))
+    const childLocal = createUserMessage({
+      content: message('child-local notice'),
+      source: { kind: 'plugin', plugin: 'test' },
+    })
+    child.followup(childLocal)
+    const foreignCoordinatorId = await ctx.subagents.followup(
+      parent,
+      started.childId,
+      message('foreign coordinator'),
+      {
+        source: {
+          kind: 'coordinator',
+          form: 'relay',
+          senderSessionId: SessionId('foreign-parent'),
+        },
+        signal: testSignal,
+      },
+    )
+
+    expect(ctx.subagents.listPendingFollowups(parent, started.childId)).toEqual([
+      { messageId: cancelledId, content: message('stale request') },
+      { messageId: keptId, content: message('current request') },
+    ])
+    expect(ctx.subagents.cancelPendingFollowup(parent, started.childId, childLocal.id)).toBe(false)
+    expect(ctx.subagents.cancelPendingFollowup(parent, started.childId, foreignCoordinatorId)).toBe(false)
+    expect(ctx.subagents.cancelPendingFollowup(parent, started.childId, cancelledId)).toBe(true)
+    expect(ctx.subagents.cancelPendingFollowup(parent, started.childId, cancelledId)).toBe(false)
+    expect(child.inbox.nextTurn.map(item => item.id)).toEqual([
+      keptId,
+      childLocal.id,
+      foreignCoordinatorId,
+    ])
+
+    releaseFirst.resolve(undefined)
+    await waitNoActivation(ctx, started.childId)
+    const loaded = await ctx.sessionPersistence.load(started.childId)
+    expect(userTexts(loaded.events)).toEqual(['child task', 'current request', 'foreign coordinator'])
+    expect(hasUserText(loaded.events, 'child-local notice')).toBe(true)
+    expect(loaded.events.some(event => event.type === 'agent/inbox/spliced'
+      && event.data.target === 'next-turn'
+      && event.data.removedCount === 1
+      && event.data.outcome === 'canceled')).toBe(true)
+  })
+
+  it('returns false without interrupting when inbox claim wins the race', async () => {
+    const releaseFirst = Promise.withResolvers<undefined>()
+    const releaseClaimed = Promise.withResolvers<undefined>()
+    const adapter = new GatedAdapter([
+      { chunks: textResponse('first'), gate: releaseFirst.promise },
+      { chunks: textResponse('claimed'), gate: releaseClaimed.promise },
+    ])
+    const { ctx, parent } = await setupWith(adapter)
+    parkParent(ctx, parent)
+    const started = await ctx.subagents.startContinuable(startSpec(parent))
+    await vi.waitFor(() => { expect(adapter.requests).toHaveLength(1) })
+    const child = ctx.agents.get(started.childId)!
+    const messageId = await coordinatorFollowup(ctx, parent, started.childId, message('already starting'))
+    const cancel = vi.spyOn(child, 'cancel')
+
+    releaseFirst.resolve(undefined)
+    await vi.waitFor(() => { expect(adapter.requests).toHaveLength(2) })
+    expect(ctx.subagents.listPendingFollowups(parent, started.childId)).toEqual([])
+    expect(ctx.subagents.cancelPendingFollowup(parent, started.childId, messageId)).toBe(false)
+    expect(cancel).not.toHaveBeenCalled()
+
+    releaseClaimed.resolve(undefined)
+    await waitNoActivation(ctx, started.childId)
+  })
+
+  it('settles naturally when cancellation removes the final queued follow-up', async () => {
+    const release = Promise.withResolvers<undefined>()
+    const adapter = new GatedAdapter([{ chunks: textResponse('first'), gate: release.promise }])
+    const { ctx, parent } = await setupWith(adapter)
+    parkParent(ctx, parent)
+    const started = await ctx.subagents.startContinuable(startSpec(parent))
+    await vi.waitFor(() => { expect(adapter.requests).toHaveLength(1) })
+    const messageId = await coordinatorFollowup(ctx, parent, started.childId, message('obsolete'))
+
+    expect(ctx.subagents.cancelPendingFollowup(parent, started.childId, messageId)).toBe(true)
+    expect(ctx.subagents.listPendingFollowups(parent, started.childId)).toEqual([])
+    release.resolve(undefined)
+    await waitNoActivation(ctx, started.childId)
+
+    expect(adapter.requests).toHaveLength(1)
+    const loaded = await ctx.sessionPersistence.load(started.childId)
+    expect(userTexts(loaded.events)).toEqual(['child task'])
+    expect(loaded.events.some(event => event.type === 'agent/inbox/spliced'
+      && event.data.target === 'next-turn'
+      && event.data.removedCount === 1
+      && event.data.outcome === 'canceled')).toBe(true)
+  })
+
+  it('rejects stale same-id and deep-ancestor callers before exposing pending state', async () => {
+    const releaseChild = Promise.withResolvers<undefined>()
+    const releaseGrandchild = Promise.withResolvers<undefined>()
+    const adapter = new GatedAdapter([
+      { chunks: textResponse('child'), gate: releaseChild.promise },
+      { chunks: textResponse('grandchild'), gate: releaseGrandchild.promise },
+    ])
+    const { ctx, parent } = await setupWith(adapter)
+    parkParent(ctx, parent)
+    const childStart = await ctx.subagents.startContinuable(startSpec(parent))
+    await vi.waitFor(() => { expect(adapter.requests).toHaveLength(1) })
+    const child = ctx.agents.get(childStart.childId)!
+    const grandchildStart = await ctx.subagents.startContinuable(startSpec(child))
+    await vi.waitFor(() => { expect(adapter.requests).toHaveLength(2) })
+    const pendingId = await coordinatorFollowup(ctx, child, grandchildStart.childId, message('child owned'))
+    const stale = { ...parent, id: parent.id } as unknown as Agent
+
+    expect(() => ctx.subagents.listPendingFollowups(stale, childStart.childId))
+      .toThrow(/exact live parent agent/)
+    expect(() => ctx.subagents.cancelPendingFollowup(stale, childStart.childId, pendingId))
+      .toThrow(/exact live parent agent/)
+    expect(() => ctx.subagents.listPendingFollowups(parent, grandchildStart.childId))
+      .toThrow(/another parent session/)
+    expect(() => ctx.subagents.cancelPendingFollowup(parent, grandchildStart.childId, pendingId))
+      .toThrow(/another parent session/)
+    expect(ctx.subagents.listPendingFollowups(child, grandchildStart.childId))
+      .toEqual([{ messageId: pendingId, content: message('child owned') }])
+    expect(ctx.subagents.cancelPendingFollowup(child, grandchildStart.childId, pendingId)).toBe(true)
+
+    releaseChild.resolve(undefined)
+    releaseGrandchild.resolve(undefined)
+    await waitNoActivation(ctx, grandchildStart.childId)
+    await waitNoActivation(ctx, childStart.childId)
+  })
+
+  it('rejects a wrong live parent and reports absent targets as uninspectable without resume', async () => {
+    const release = Promise.withResolvers<undefined>()
+    const adapter = new GatedAdapter([{ chunks: textResponse('done'), gate: release.promise }])
+    const { ctx, parent } = await setupWith(adapter)
+    parkParent(ctx, parent)
+    const started = await ctx.subagents.startContinuable(startSpec(parent))
+    await vi.waitFor(() => { expect(adapter.requests).toHaveLength(1) })
+    const messageId = await coordinatorFollowup(ctx, parent, started.childId, message('owned'))
+    const stranger = ctx.agentLoop.create(SessionId('stranger'), { provider: 'mock', model: 'mock' })
+
+    expect(() => ctx.subagents.listPendingFollowups(stranger, started.childId))
+      .toThrow(/another parent session/)
+    expect(() => ctx.subagents.cancelPendingFollowup(stranger, started.childId, messageId))
+      .toThrow(/another parent session/)
+    expect(() => ctx.subagents.listPendingFollowups(parent, SessionId('missing')))
+      .toThrow(/pending-message state is unavailable without resuming/)
+    expect(() => ctx.subagents.cancelPendingFollowup(parent, SessionId('missing'), messageId))
+      .toThrow(/pending-message state is unavailable without resuming/)
+    expect(ctx.agents.get(SessionId('missing'))).toBeUndefined()
+
+    release.resolve(undefined)
+    await waitNoActivation(ctx, started.childId)
+  })
+
+  it('reports a disposal-in-progress Activation as uninspectable', async () => {
+    const release = Promise.withResolvers<undefined>()
+    const adapter = new GatedAdapter([{ chunks: textResponse('done'), gate: release.promise }])
+    const { ctx, parent } = await setupWith(adapter)
+    parkParent(ctx, parent)
+    const started = await ctx.subagents.startContinuable(startSpec(parent))
+    await vi.waitFor(() => { expect(adapter.requests).toHaveLength(1) })
+    const messageId = await coordinatorFollowup(ctx, parent, started.childId, message('pending'))
+    const manager = (ctx.subagents as unknown as {
+      continuations: { activations: Map<SessionId, { disposal?: Promise<void> }> }
+    }).continuations
+    const draining = drainManager(ctx)
+    await vi.waitFor(() => {
+      expect(manager.activations.get(started.childId)?.disposal).toBeDefined()
+    })
+
+    expect(() => ctx.subagents.listPendingFollowups(parent, started.childId))
+      .toThrow(/pending-message state is unavailable without resuming/)
+    expect(() => ctx.subagents.cancelPendingFollowup(parent, started.childId, messageId))
+      .toThrow(/pending-message state is unavailable without resuming/)
+
+    release.resolve(undefined)
+    await draining
   })
 })
 

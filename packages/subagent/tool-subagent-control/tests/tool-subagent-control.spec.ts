@@ -210,9 +210,13 @@ describe('dsh-tool-subagent-control', () => {
     await ctx.plugin(SubagentRuntime)
     const fiber = await ctx.plugin(tool)
     expect(ctx.tools.schemas().some(schema => schema.name === 'send_message')).toBe(true)
+    expect(ctx.tools.schemas().some(schema => schema.name === 'list_pending_messages')).toBe(true)
+    expect(ctx.tools.schemas().some(schema => schema.name === 'cancel_pending_message')).toBe(true)
     expect(ctx.tools.schemas().some(schema => schema.name === 'interrupt_agent')).toBe(true)
     await fiber.dispose()
     expect(ctx.tools.schemas().some(schema => schema.name === 'send_message')).toBe(false)
+    expect(ctx.tools.schemas().some(schema => schema.name === 'list_pending_messages')).toBe(false)
+    expect(ctx.tools.schemas().some(schema => schema.name === 'cancel_pending_message')).toBe(false)
     expect(ctx.tools.schemas().some(schema => schema.name === 'interrupt_agent')).toBe(false)
   })
 
@@ -221,6 +225,169 @@ describe('dsh-tool-subagent-control', () => {
     expect(tool.name).toBe('tool-subagent-control')
     expect(tool.inject).toEqual(['tools', 'subagents'])
     expect(typeof tool.apply).toBe('function')
+  })
+})
+
+describe('dsh-tool-subagent-control pending messages', () => {
+  it('registers explicit list and cancel schemas with no reorder or priority controls', async () => {
+    const { ctx } = await setup([])
+    const list = ctx.tools.schemas().find(schema => schema.name === 'list_pending_messages')
+    const cancel = ctx.tools.schemas().find(schema => schema.name === 'cancel_pending_message')
+    expect(list).toBeDefined()
+    expect(cancel).toBeDefined()
+    const listProps = (list!.parameters as { properties?: Record<string, unknown> }).properties ?? {}
+    const cancelProps = (cancel!.parameters as { properties?: Record<string, unknown> }).properties ?? {}
+    expect(Object.keys(listProps).sort()).toEqual(['limit', 'offset', 'subagent_id'])
+    expect(Object.keys(cancelProps).sort()).toEqual(['message_id', 'subagent_id'])
+    expect(JSON.stringify([list, cancel])).not.toMatch(/reorder|priority|replace/)
+  })
+
+  it('lists bounded FIFO previews and cancels one still-pending send_message by id', async () => {
+    const releaseFirst = Promise.withResolvers<undefined>()
+    const adapter = new GatedAdapter([
+      { chunks: textResponse('first'), gate: releaseFirst.promise },
+      { chunks: textResponse('kept') },
+    ])
+    const { ctx, parent } = await setupWith(adapter)
+    const started = await ctx.subagents.startContinuable({
+      provider: 'spawn',
+      label: 'long work',
+      request: { prompt: [{ type: 'text', text: 'long work' }], parent },
+      signal: testToolSignal,
+    })
+    await vi.waitFor(() => { expect(adapter.requests).toHaveLength(1) })
+    const child = ctx.agents.get(started.childId)!
+    await callTool(ctx, 'send_message', {
+      subagent_id: started.childId,
+      message: `stale a${'\u0301'.repeat(400)} tail`,
+    }, parent)
+    await callTool(ctx, 'send_message', {
+      subagent_id: started.childId,
+      message: 'keep this',
+    }, parent)
+    const [stale, kept] = child.inbox.nextTurn
+
+    const listed = await callTool(ctx, 'list_pending_messages', { subagent_id: started.childId }, parent)
+    expect(listed.isError).toBe(false)
+    expect(text(listed)).toContain(`${stale!.id} — stale `)
+    expect(text(listed)).toContain('…')
+    const firstPreview = text(listed).split('\n')[0]!.split(' — ')[1]!
+    expect(Array.from(firstPreview)).toHaveLength(160)
+    expect(text(listed)).toContain(`${kept!.id} — keep this`)
+    expect(text(listed)).toContain('(total: 2)')
+
+    const firstPage = await callTool(ctx, 'list_pending_messages', {
+      subagent_id: started.childId,
+      limit: 1,
+    }, parent)
+    expect(text(firstPage)).toContain(`${stale!.id} — stale `)
+    expect(text(firstPage)).not.toContain(`${kept!.id} — keep this`)
+    expect(text(firstPage)).toContain('(total: 2; next offset: 1)')
+    const emptyPage = await callTool(ctx, 'list_pending_messages', {
+      subagent_id: started.childId,
+      offset: 20,
+    }, parent)
+    expect(text(emptyPage)).toBe('(no messages at offset 20; total: 2)')
+
+    const cancelled = await callTool(ctx, 'cancel_pending_message', {
+      subagent_id: started.childId,
+      message_id: stale!.id,
+    }, parent)
+    expect(cancelled.isError).toBe(false)
+    expect(text(cancelled)).toBe(`cancelled pending message ${stale!.id} for subagent ${started.childId}`)
+    const repeated = await callTool(ctx, 'cancel_pending_message', {
+      subagent_id: started.childId,
+      message_id: stale!.id,
+    }, parent)
+    expect(repeated.isError).toBe(false)
+    expect(text(repeated)).toContain('was no longer pending')
+
+    const remaining = await callTool(ctx, 'list_pending_messages', { subagent_id: started.childId }, parent)
+    expect(text(remaining)).toBe(`${kept!.id} — keep this\n(total: 1)`)
+    releaseFirst.resolve(undefined)
+    await waitNoActivation(ctx, started.childId)
+    const loaded = await ctx.sessionPersistence.load(started.childId)
+    const prompts = loaded.events.flatMap(event => event.type === 'user/message' && event.data.source.kind !== 'plugin'
+      ? event.data.content.flatMap(block => block.type === 'text' ? [block.text] : [])
+      : [])
+    expect(prompts).toEqual(['long work', 'keep this'])
+  })
+
+  it('reports claim-wins as not pending without cancelling the active turn', async () => {
+    const releaseFirst = Promise.withResolvers<undefined>()
+    const releaseClaimed = Promise.withResolvers<undefined>()
+    const adapter = new GatedAdapter([
+      { chunks: textResponse('first'), gate: releaseFirst.promise },
+      { chunks: textResponse('claimed'), gate: releaseClaimed.promise },
+    ])
+    const { ctx, parent } = await setupWith(adapter)
+    const started = await ctx.subagents.startContinuable({
+      provider: 'spawn',
+      label: 'long work',
+      request: { prompt: [{ type: 'text', text: 'long work' }], parent },
+      signal: testToolSignal,
+    })
+    await vi.waitFor(() => { expect(adapter.requests).toHaveLength(1) })
+    const child = ctx.agents.get(started.childId)!
+    await callTool(ctx, 'send_message', {
+      subagent_id: started.childId,
+      message: 'starts soon',
+    }, parent)
+    const queuedId = child.inbox.nextTurn[0]!.id
+    const cancel = vi.spyOn(child, 'cancel')
+
+    releaseFirst.resolve(undefined)
+    await vi.waitFor(() => { expect(adapter.requests).toHaveLength(2) })
+    const result = await callTool(ctx, 'cancel_pending_message', {
+      subagent_id: started.childId,
+      message_id: queuedId,
+    }, parent)
+    expect(result.isError).toBe(false)
+    expect(text(result)).toContain('was no longer pending')
+    expect(cancel).not.toHaveBeenCalled()
+
+    releaseClaimed.resolve(undefined)
+    await waitNoActivation(ctx, started.childId)
+  })
+
+  it('fails loud for non-resident state, missing caller authority, and invalid cancel input', async () => {
+    const { ctx, parent } = await setup([])
+    const absent = await callTool(ctx, 'list_pending_messages', { subagent_id: 'missing' }, parent)
+    expect(absent.isError).toBe(true)
+    expect(text(absent)).toContain('unavailable without resuming')
+    const noListCaller = await callTool(ctx, 'list_pending_messages', { subagent_id: 'missing' })
+    expect(noListCaller.isError).toBe(true)
+    expect(text(noListCaller)).toContain('requires a calling agent')
+    const noCancelCaller = await callTool(ctx, 'cancel_pending_message', {
+      subagent_id: 'missing',
+      message_id: 'message',
+    })
+    expect(noCancelCaller.isError).toBe(true)
+    expect(text(noCancelCaller)).toContain('requires a calling agent')
+    const cancel = vi.spyOn(ctx.subagents, 'cancelPendingFollowup')
+    const invalid = await callTool(ctx, 'cancel_pending_message', {
+      subagent_id: 'missing',
+      message_id: 42,
+    }, parent)
+    expect(invalid.isError).toBe(true)
+    expect(cancel).not.toHaveBeenCalled()
+    const list = vi.spyOn(ctx.subagents, 'listPendingFollowups')
+    const invalidPage = await callTool(ctx, 'list_pending_messages', {
+      subagent_id: 'missing',
+      offset: -1,
+      limit: 101,
+    }, parent)
+    expect(invalidPage.isError).toBe(true)
+    expect(text(invalidPage)).toContain('offset must be a non-negative safe integer')
+    expect(list).not.toHaveBeenCalled()
+    const invalidLimit = await callTool(ctx, 'list_pending_messages', {
+      subagent_id: 'missing',
+      offset: 0,
+      limit: 101,
+    }, parent)
+    expect(invalidLimit.isError).toBe(true)
+    expect(text(invalidLimit)).toContain('limit must be a safe integer from 1 to 100')
+    expect(list).not.toHaveBeenCalled()
   })
 })
 

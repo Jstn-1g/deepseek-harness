@@ -154,6 +154,14 @@ export interface SubagentFollowupOptions {
   readonly signal: AbortSignal
 }
 
+/** One still-pending coordinator follow-up visible to its exact live direct parent. */
+export interface SubagentPendingFollowup {
+  /** Stable inbox identity returned by the accepting {@link SubagentRuntime.followup} call. */
+  readonly messageId: MessageId
+  /** Borrowed immutable content used by trusted same-process presentation adapters. */
+  readonly content: readonly ContentBlock[]
+}
+
 /**
  * The residency state of one continuable child, derived from Agent quiescence
  * and the owned-child set rather than a second state machine:
@@ -528,6 +536,68 @@ export class SubagentContinuationManager {
       options.signal.throwIfAborted()
       /* v8 ignore stop */
     }
+  }
+
+  /**
+   * Snapshot the exact live direct parent's still-pending coordinator follow-ups.
+   * Only `next-turn` messages attributed to that parent are visible; child-local
+   * input and already-claimed work stay outside this control surface. The read
+   * never materializes a cold child.
+   * @param parent - exact live direct parent authorizing the snapshot.
+   * @param childId - durable child session id.
+   * @returns pending follow-ups in inbox FIFO order.
+   * @throws {SubagentError} `UNAUTHORIZED` for a stale or wrong live parent,
+   *   `PENDING_MESSAGES_UNAVAILABLE` when no inspectable Activation is resident.
+   */
+  listPendingFollowups(parent: Agent, childId: SessionId): readonly SubagentPendingFollowup[] {
+    const activation = this.authorizePendingFollowupControl(parent, childId)
+    return activation.handle.agent.inbox.nextTurn
+      .filter(message => message.source.kind === 'coordinator'
+        && message.source.senderSessionId === parent.id)
+      .map(message => ({ messageId: message.id, content: message.content }))
+  }
+
+  /**
+   * Cancel one coordinator follow-up only while it remains in the child Agent's
+   * `next-turn` inbox. Claim and cancellation share one synchronous process-local
+   * cutoff: a claim that wins first makes this return `false`, and this method
+   * never interrupts or cancels the active turn. The mutation reuses the Inbox's
+   * durable canceled splice and discarded notification.
+   * @param parent - exact live direct parent authorizing cancellation.
+   * @param childId - durable child session id.
+   * @param messageId - accepted follow-up identity to cancel.
+   * @returns whether that parent-authored follow-up was still pending and removed.
+   * @throws {SubagentError} `UNAUTHORIZED` for a stale or wrong live parent,
+   *   `PENDING_MESSAGES_UNAVAILABLE` when no inspectable Activation is resident.
+   */
+  cancelPendingFollowup(parent: Agent, childId: SessionId, messageId: MessageId): boolean {
+    const activation = this.authorizePendingFollowupControl(parent, childId)
+    const pending = activation.handle.agent.inbox.nextTurn.some(message => message.id === messageId
+      && message.source.kind === 'coordinator'
+      && message.source.senderSessionId === parent.id)
+    if (!pending) return false
+    return activation.handle.agent.inbox.remove(messageId)
+  }
+
+  /** Authorize direct-parent pending-follow-up control without cold resume. */
+  private authorizePendingFollowupControl(parent: Agent, childId: SessionId): Activation {
+    if (this.ctx.agents.get(parent.id) !== parent) {
+      throw new SubagentError(
+        `subagent "${childId}" pending-message control requires the exact live parent agent`,
+        'UNAUTHORIZED',
+      )
+    }
+    const activation = this.activations.get(childId)
+    if (activation === undefined || activation.disposal !== undefined) {
+      throw new SubagentError(
+        `subagent "${childId}" has no inspectable live Activation; pending-message state is unavailable without resuming it`,
+        'PENDING_MESSAGES_UNAVAILABLE',
+      )
+    }
+    if (activation.parentSession !== parent.id) {
+      throw new SubagentError(`subagent "${childId}" belongs to another parent session`, 'UNAUTHORIZED')
+    }
+    return activation
   }
 
   /**

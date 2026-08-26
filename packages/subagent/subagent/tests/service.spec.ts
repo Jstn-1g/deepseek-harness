@@ -2,7 +2,7 @@ import { describe, expect, expectTypeOf, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import { type Agent } from '@deepseek-ai/dsh-agent'
 
-import { HarnessError } from '@deepseek-ai/dsh-llm'
+import { HarnessError, MessageId } from '@deepseek-ai/dsh-llm'
 import { carrierKeyOf } from '@deepseek-ai/dsh-scope'
 import SubagentRuntime, {
   foldSubagentDescriptor,
@@ -159,6 +159,10 @@ describe('SubagentRuntime', () => {
       [{ type: 'text', text: 'hello' }],
       { source: { kind: 'user' }, signal: new AbortController().signal },
     )).rejects.toMatchObject({ code: 'CONTINUATION_UNAVAILABLE' })
+    expect(() => subagents.listPendingFollowups(fakeParent(), SessionId('child')))
+      .toThrow(expect.objectContaining({ code: 'CONTINUATION_UNAVAILABLE' }))
+    expect(() => subagents.cancelPendingFollowup(fakeParent(), SessionId('child'), MessageId('message')))
+      .toThrow(expect.objectContaining({ code: 'CONTINUATION_UNAVAILABLE' }))
   })
 
   it.each([

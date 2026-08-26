@@ -518,6 +518,31 @@ async startContinuable(spec: ContinuableStartSpec): Promise<ContinuableStart>
 async followup( parent: Agent, childId: SessionId, content: ContentBlock[], options: SubagentFollowupOptions, ): Promise<MessageId>
 
 /**
+ * Snapshot coordinator follow-ups this exact live direct parent sent through
+ * {@link followup} and that remain in the child's `next-turn` inbox. The read
+ * neither exposes child-local input nor materializes a cold child.
+ * @param parent - exact live direct parent authorizing the snapshot.
+ * @param childId - durable child session id.
+ * @returns parent-authored pending follow-ups in FIFO order.
+ * @throws when continuation services are unavailable or parent authority fails.
+ */
+listPendingFollowups(parent: Agent, childId: SessionId): readonly SubagentPendingFollowup[]
+
+/**
+ * Cancel one coordinator follow-up only while it remains pending in the exact
+ * live direct child's `next-turn` inbox. A claim that wins first makes this a
+ * `false` no-op on a live child; this operation never interrupts active work
+ * or cold-resumes a child, and an absent child fails as uninspectable rather
+ * than claiming its persisted queue is empty.
+ * @param parent - exact live direct parent authorizing cancellation.
+ * @param childId - durable child session id.
+ * @param messageId - accepted follow-up identity to cancel.
+ * @returns whether the follow-up was still pending and removed.
+ * @throws when continuation services are unavailable or parent authority fails.
+ */
+cancelPendingFollowup(parent: Agent, childId: SessionId, messageId: MessageId): boolean
+
+/**
  * Interrupt one live continuable child's current turn under a human parent
  * address or an exact live ancestor Agent. Fire-and-return: the cancel
  * signal is issued before this returns, but the target may keep running

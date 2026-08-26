@@ -1,6 +1,6 @@
 {
   "name": "@deepseek-ai/dsh-subagent",
-  "description": "Abstract subagent seam (ctx.subagents): named-provider registry for delegating to child agents",
+  "description": "Subagent seam (ctx.subagents): provider registry, continuable child lifecycle, and direct-parent follow-up control",
   "version": "0.1.1-rc.2",
   "publishConfig": {
     "access": "public"

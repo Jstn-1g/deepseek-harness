@@ -70,6 +70,9 @@ const SUBAGENT_DURABILITY_FAILURE_CONFIG = fileURLToPath(
 const SUBAGENT_CONTINUABLE_INHERITANCE_CONFIG = fileURLToPath(
   new URL('../subagent-continuable-inheritance.cordis.yml', import.meta.url),
 )
+const SUBAGENT_PENDING_MESSAGES_CONFIG = fileURLToPath(
+  new URL('../subagent-pending-messages.cordis.yml', import.meta.url),
+)
 const LSP_CONFIG = fileURLToPath(new URL('./lsp.cordis.yml', import.meta.url))
 const WEB_CONFIG = fileURLToPath(new URL('../web.cordis.yml', import.meta.url))
 const FS_SEARCH_CONFIG = fileURLToPath(new URL('./fs-search.cordis.yml', import.meta.url))
@@ -133,12 +136,12 @@ async function prepareFsSearchWorkspace(cwd: string): Promise<void> {
 // TODO(acp-snapshot-ownership): Move backend/product scenarios to headless while
 // retaining ACP protocol contracts here.
 
-function fixtureText(name: string): string {
-  return readFileSync(join(SNAPSHOTS_DIR, name, 'session.jsonl'), 'utf8')
+function fixtureText(name: string, file = 'session.jsonl'): string {
+  return readFileSync(join(SNAPSHOTS_DIR, name, file), 'utf8')
 }
 
-function fixtureRecords(name: string): unknown[] {
-  return fixtureText(name)
+function fixtureRecords(name: string, file = 'session.jsonl'): unknown[] {
+  return fixtureText(name, file)
     .trimEnd()
     .split('\n')
     .map(line => JSON.parse(line) as unknown)
@@ -502,6 +505,20 @@ const SCENARIOS: Scenario[] = [
     pinsChildSystemPrompts: [1],
     configPath: SUBAGENT_CONTINUABLE_INHERITANCE_CONFIG,
   },
+  // Authored assembled pending-control transcript: a fixture fence holds the
+  // real child before its first step while the parent queues two follow-ups,
+  // pages the live FIFO snapshot, cancels the first returned identity, and
+  // relists. Releasing the fence then admits only the surviving follow-up; the
+  // child fixture retains the durable canceled splice and no canceled
+  // user/message.
+  {
+    name: 'subagent-pending-messages',
+    hasModelTurn: true,
+    recorded: false,
+    pinsChildToolSchemas: [1],
+    pinsChildSystemPrompts: [1],
+    configPath: SUBAGENT_PENDING_MESSAGES_CONFIG,
+  },
   // The in-process child is published before its first follow-up fails. The
   // foreground tool retains both that run-result failure and an independent
   // published-handle disposal failure.
@@ -700,6 +717,45 @@ defineAcpSnapshotSuite({
   scenarios: SCENARIOS,
   mode: snapshotModeFromEnv(process.env.DSH_SNAPSHOT),
   hasPwsh,
+})
+
+it('pins assembled bounded pending-message inspection and cancellation before child work', () => {
+  const parent = fixtureText('subagent-pending-messages')
+  const child = fixtureRecords('subagent-pending-messages', 'session.1.jsonl')
+  const childUserMessages = child.flatMap((record) => {
+    if (record === null || typeof record !== 'object') return []
+    const row = record as { type?: unknown; data?: unknown }
+    return row.type === 'user/message' ? [JSON.stringify(row.data)] : []
+  })
+  const canceledSplices = child.filter((record) => {
+    if (record === null || typeof record !== 'object') return false
+    const row = record as {
+      type?: unknown
+      data?: { target?: unknown; removedCount?: unknown; inserted?: unknown; outcome?: unknown }
+    }
+    return row.type === 'agent/inbox/spliced'
+      && row.data?.target === 'next-turn'
+      && row.data.removedCount === 1
+      && Array.isArray(row.data.inserted)
+      && row.data.inserted.length === 0
+      && row.data.outcome === 'canceled'
+  })
+  const coordinatorInserts = child.filter((record) => {
+    if (record === null || typeof record !== 'object') return false
+    const row = record as { type?: unknown; data?: { inserted?: Array<{ source?: { kind?: unknown } }> } }
+    return row.type === 'agent/inbox/spliced'
+      && row.data?.inserted?.some(message => message.source?.kind === 'coordinator') === true
+  })
+
+  expect(parent).toContain('44444444-4444-4444-8444-444444444444 — CANCEL_ME')
+  expect(parent).toContain('(total: 2; next offset: 1)')
+  expect(parent).toContain('55555555-5555-4555-8555-555555555555 — KEEP_ME')
+  expect(parent).toContain('(total: 1)')
+  expect(parent).toContain('cancelled pending message 44444444-4444-4444-8444-444444444444')
+  expect(coordinatorInserts).toHaveLength(2)
+  expect(canceledSplices).toHaveLength(1)
+  expect(childUserMessages.join('\n')).not.toContain('CANCEL_ME')
+  expect(childUserMessages.join('\n')).toContain('KEEP_ME')
 })
 
 it('pins native DeepSeek Files offload and inline fallback in assembled requests', async () => {

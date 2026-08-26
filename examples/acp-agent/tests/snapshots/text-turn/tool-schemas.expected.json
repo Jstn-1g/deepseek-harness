@@ -46,6 +46,27 @@
       }
     },
     {
+      "name": "cancel_pending_message",
+      "description": "Cancel one message you queued through send_message for a direct background subagent, but only if it has not started. This never interrupts the current turn and never removes the subagent's own context or notices. The result is cancelled=false when the message was already claimed, already cancelled, or unknown on a live child. A non-resident child is reported as unavailable rather than not pending; use interrupt_agent separately for active work.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "subagent_id": {
+            "type": "string",
+            "description": "The direct subagent id that owns the pending message."
+          },
+          "message_id": {
+            "type": "string",
+            "description": "A pending message id returned by list_pending_messages."
+          }
+        },
+        "required": [
+          "subagent_id",
+          "message_id"
+        ]
+      }
+    },
+    {
       "name": "create_goal",
       "description": "Create one persisted same-session completion goal when the current direct human request is a long-running objective that should continue across autonomous goal rounds. You may infer that intent without requiring the user to say \"create a goal\". Do not use this for trivial single-turn work. Execution rejects non-human and subagent authority.",
       "parameters": {
@@ -198,6 +219,32 @@
             ]
           }
         }
+      }
+    },
+    {
+      "name": "list_pending_messages",
+      "description": "List messages you queued for one direct background subagent through send_message that have not started yet. The result is a FIFO snapshot of stable message ids and bounded text previews. It does not show the subagent's current turn, initial task, injected context, or internal notices, and it never resumes a non-resident subagent; that state is reported as unavailable instead of an empty queue. Pages are snapshot-relative, so relist after any mutation. A listed message may start before a later cancellation call.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "subagent_id": {
+            "type": "string",
+            "description": "The direct subagent id returned when the background subagent was started."
+          },
+          "offset": {
+            "type": "integer",
+            "description": "Zero-based FIFO offset for this snapshot; defaults to 0.",
+            "default": 0
+          },
+          "limit": {
+            "type": "integer",
+            "description": "Maximum messages to return, from 1 to 100; defaults to 20.",
+            "default": 20
+          }
+        },
+        "required": [
+          "subagent_id"
+        ]
       }
     },
     {
