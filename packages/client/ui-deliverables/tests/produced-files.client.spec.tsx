@@ -381,17 +381,26 @@ describe('ProducedFiles row', () => {
     bounds.mockRestore()
   })
 
-  it('keeps the folder action absent without overflow or a local native opener', () => {
+  it('keeps chips inert and the folder action absent without a local native opener', () => {
     const openFile = vi.fn<(path: string) => void>()
     const view = render(
-      <ProducedFiles matched={['a.md']} openFile={openFile} {...capability(true)} t={t} />,
+      <ProducedFiles matched={['docs/a.md']} openFile={openFile} {...capability(true)} t={t} />,
     )
-    const overflowing = ['a.md', 'b.md', 'c.md', 'd.md', 'e.md', 'f.md', 'g.md']
+    const overflowing = ['docs/a.md', 'b.md', 'c.md', 'd.md', 'e.md', 'f.md', 'g.md']
+    const row = view.container.querySelector('[data-produced-files-row]')
+    if (!(row instanceof HTMLElement)) throw new Error('produced row missing')
+    expect(within(row).getByRole('button', { name: '打开 docs/a.md' })).toBeTruthy()
     expect(view.queryByRole('button', { name: '在文件夹中显示' })).toBeNull()
     for (const unavailable of [capability(false), capability(true, false), capability(undefined)]) {
       view.rerender(<ProducedFiles matched={overflowing} openFile={openFile} {...unavailable} t={t} />)
+      expect(within(row).queryByRole('button', { name: '打开 docs/a.md' })).toBeNull()
+      const chip = within(row).getByText('a.md')
+      expect(chip.tagName).toBe('SPAN')
+      expect(chip.getAttribute('title')).toBe('docs/a.md')
+      fireEvent.click(chip)
       expect(view.queryByRole('button', { name: '在文件夹中显示' })).toBeNull()
     }
+    expect(openFile).not.toHaveBeenCalled()
   })
 
   it('uses singular English copy when exactly one file is hidden', () => {

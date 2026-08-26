@@ -30,7 +30,7 @@
   overflow: hidden;
 }
 
-/* One produced file. A link by behavior (it opens the file), a chip by shape:
+/* One produced file. A button when the Host can open it, otherwise inert text;
    full paths are long, while the measured lane stays on one row. */
 .file {
   flex: 0 0 auto;
@@ -51,6 +51,15 @@
 .file:hover {
   color: var(--dsw-alias-label-primary);
   text-decoration: underline;
+}
+
+.fileInert {
+  cursor: default;
+}
+
+.fileInert:hover {
+  color: var(--dsw-alias-label-secondary);
+  text-decoration: none;
 }
 
 .file:focus-visible,
