@@ -791,6 +791,27 @@ describe('remaining branches', () => {
     })])
   })
 
+  it('settles a Host-accepted fork title before the fork result resolves', async () => {
+    const api = new FakeApiClient()
+    api.onFork = () => Promise.resolve(ok({
+      sessionId: S2,
+      forkTitle: { title: 'Parent (1)', seq: 7 },
+    }))
+    const manager = new SessionManager(api, fakeRemote())
+
+    const result = await manager.fork({ sessionId: S1, increaseTitle: true })
+
+    expect(result).toEqual({
+      ok: true,
+      value: { sessionId: S2, forkTitle: { title: 'Parent (1)', seq: 7 } },
+    })
+    expect(manager.getListSnapshot().items).toEqual([expect.objectContaining({
+      sessionId: S2,
+      parentSessionId: S1,
+      title: 'Parent (1)',
+    })])
+  })
+
   it('reconciles a preallocated id after an ordinary transport failure', async () => {
     const api = new FakeApiClient()
     api.onCreate = () => Promise.reject(new Error('response lost'))

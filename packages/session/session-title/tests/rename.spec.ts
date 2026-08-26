@@ -179,3 +179,145 @@ describe('SessionTitleService.rename', () => {
     expect(ctx.sessionTitle.get(session)?.source.kind).toBe('user')
   })
 })
+
+describe('SessionTitleService.increaseForkTitle', () => {
+  it.each([
+    ['Roadmap', 40, 'Roadmap (1)'],
+    ['Roadmap (9)', 40, 'Roadmap (10)'],
+    ['计划（9）', 40, '计划（10）'],
+    ['1234567890', 8, '1234 (1)'],
+    ['A (9)', 5, 'A(10)'],
+    ['计划（9）', 8, '（10）'],
+  ])('increments %j within a %i-byte title limit', async (sourceTitle, maxTitleBytes, expected) => {
+    const ctx = new Context()
+    await ctx.plugin(SessionStore)
+    await ctx.plugin(SessionTitleService, {
+      ...CONFIG,
+      fallbackMaxBytes: Math.min(CONFIG.fallbackMaxBytes, maxTitleBytes),
+      maxTitleBytes,
+    })
+    const parent = ctx.sessions.create(SessionId(`parent-${maxTitleBytes}-${sourceTitle}`))
+    parent.append('session/title', {
+      title: sourceTitle,
+      messageSeqs: [],
+      source: { kind: 'user' },
+    })
+    const child = ctx.sessions.fork(
+      parent,
+      undefined,
+      SessionId(`fork-${maxTitleBytes}-${sourceTitle}`),
+    )
+
+    const accepted = ctx.sessionTitle.increaseForkTitle(child)
+
+    expect(accepted).toMatchObject({
+      title: expected,
+      messageSeqs: [],
+      source: { kind: 'fork' },
+    })
+    expect(Buffer.byteLength(accepted?.title ?? '', 'utf8')).toBeLessThanOrEqual(maxTitleBytes)
+    expect(foldSessionTitle(child.events)?.source).toEqual({ kind: 'fork' })
+    expect(ctx.sessionTitle.increaseForkTitle(child)).toBeUndefined()
+  })
+
+  it('does nothing without a seed title and bounds provenance-only fallback under tiny current limits', async () => {
+    const ctx = new Context()
+    await ctx.plugin(SessionStore)
+    await ctx.plugin(SessionTitleService, {
+      fallbackMaxWords: 1,
+      fallbackMaxBytes: 2,
+      maxTitleBytes: 2,
+    })
+    const untitledParent = ctx.sessions.create(SessionId('fork-untitled-parent'))
+    const untitled = ctx.sessions.fork(
+      untitledParent,
+      undefined,
+      SessionId('fork-untitled'),
+    )
+    expect(ctx.sessionTitle.increaseForkTitle(untitled)).toBeUndefined()
+    expect(untitled.events.some(event => event.type === 'session/title')).toBe(false)
+
+    const tooSmallParent = ctx.sessions.create(SessionId('fork-marker-too-small-parent'))
+    tooSmallParent.append('session/title', {
+      title: 'A',
+      messageSeqs: [],
+      source: { kind: 'user' },
+    })
+    const tooSmall = ctx.sessions.fork(
+      tooSmallParent,
+      undefined,
+      SessionId('fork-marker-too-small'),
+    )
+    expect(ctx.sessionTitle.increaseForkTitle(tooSmall)).toMatchObject({
+      title: 'A',
+      messageSeqs: [],
+      source: { kind: 'fork' },
+    })
+    expect(tooSmall.events.filter(event => event.type === 'session/title')).toHaveLength(2)
+    expect(ctx.sessionTitle.increaseForkTitle(tooSmall)).toBeUndefined()
+
+    // The seeded value may have been accepted under an older, larger config.
+    // Provenance repair still obeys the CURRENT byte limit after a shrink.
+    const shrunkParent = ctx.sessions.create(SessionId('fork-config-shrink-parent'))
+    shrunkParent.append('session/title', {
+      title: 'ABCD',
+      messageSeqs: [],
+      source: { kind: 'user' },
+    })
+    const shrunk = ctx.sessions.fork(
+      shrunkParent,
+      undefined,
+      SessionId('fork-config-shrink'),
+    )
+    const shrunkAccepted = ctx.sessionTitle.increaseForkTitle(shrunk)
+    expect(shrunkAccepted).toMatchObject({
+      title: 'AB',
+      messageSeqs: [],
+      source: { kind: 'fork' },
+    })
+    expect(Buffer.byteLength(shrunkAccepted?.title ?? '', 'utf8')).toBeLessThanOrEqual(2)
+
+    // With fewer bytes than one inherited code point, there is no valid
+    // non-empty title event to append. The service reports a clean no-op.
+    const emptyNormalizedParent = ctx.sessions.create(SessionId('fork-empty-normalized-parent'))
+    emptyNormalizedParent.append('session/title', {
+      title: '计划',
+      messageSeqs: [],
+      source: { kind: 'user' },
+    })
+    const emptyNormalized = ctx.sessions.fork(
+      emptyNormalizedParent,
+      undefined,
+      SessionId('fork-empty-normalized'),
+    )
+    expect(ctx.sessionTitle.increaseForkTitle(emptyNormalized)).toBeUndefined()
+    expect(emptyNormalized.events.filter(event => event.type === 'session/title')).toHaveLength(1)
+  })
+
+  it('rejects a detached session', async () => {
+    const ctx = new Context()
+    await ctx.plugin(SessionStore)
+    await ctx.plugin(SessionTitleService, CONFIG)
+    expect(() => ctx.sessionTitle.increaseForkTitle(Session.create(SessionId('detached-fork'))))
+      .toThrow(/not live in this store/)
+
+    const ordinary = ctx.sessions.create(SessionId('ordinary-session'))
+    ordinary.append('session/title', {
+      title: 'Ordinary',
+      messageSeqs: [],
+      source: { kind: 'user' },
+    })
+    expect(() => ctx.sessionTitle.increaseForkTitle(ordinary)).toThrow(/not a seeded fork child/)
+
+    const forged = ctx.sessions.create(SessionId('forged-fork-meta'), {
+      meta: { parentSession: ordinary.id, seedLength: 1 },
+    })
+    forged.append('session/title', {
+      title: 'Forged',
+      messageSeqs: [],
+      source: { kind: 'user' },
+    })
+    expect(forged.firstLiveSeq).toBe(0)
+    expect(() => ctx.sessionTitle.increaseForkTitle(forged)).toThrow(/not a seeded fork child/)
+  })
+})

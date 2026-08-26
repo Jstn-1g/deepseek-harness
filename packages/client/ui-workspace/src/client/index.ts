@@ -89,7 +89,7 @@ export function apply(ctx: ClientContext): void {
       ctx.sessions.fork({ sessionId, increaseTitle: true })
         .then((childId) => { ctx.sessions.open(childId) })
         .catch(() => {
-          // Fork or child-rename failure keeps the current selection.
+          // A rejected fork keeps the current selection; Host contains title-policy failures.
         })
     },
     renameWorkspace: async (workspaceId, title) => { await ctx.workspaces.rename(workspaceId, title) },

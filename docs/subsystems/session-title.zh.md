@@ -8,7 +8,7 @@
 
 ## 持久标题状态
 
-提供方生成修订时会记录 `SessionTitleProviderId`。`SessionTitleEventData` 列出生成标题时使用的精确人类消息 seq，`SessionTitleSnapshot` 则加入 `foldSessionTitle()` 选出的持久事件封装信息。
+提供方生成修订时会记录 `SessionTitleProviderId`。`SessionTitleEventData` 会列出回退标题与提供方标题使用的精确人类消息 seq；用户直接赋值与 fork 直接赋值都不引用消息，且只有用户来源会钉住自动生成。`SessionTitleSnapshot` 则加入 `foldSessionTitle()` 选出的持久事件封装信息。
 
 ```ts type-equiv
 /** Identifies one session-title provider registration. */
@@ -38,6 +38,10 @@ type SessionTitleSource =
     /** Explicit user rename: pins the title — automatic generation stops scheduling. */
     readonly kind: 'user'
   }
+  | {
+    /** Host-assigned fork deduplication: automatic generation remains eligible. */
+    readonly kind: 'fork'
+  }
 ```
 
 ```ts type-equiv
@@ -45,9 +49,9 @@ type SessionTitleSource =
 interface SessionTitleEventData {
   /** Normalized non-empty title text. */
   readonly title: string
-  /** Exact human `user/message` seqs used to derive this title; empty for an explicit user rename. */
+  /** Exact human `user/message` seqs used to derive this title; empty for direct user or fork assignment. */
   readonly messageSeqs: number[]
-  /** Whether the built-in fallback, a registered provider, or the user supplied the title. */
+  /** Whether fallback, a provider, the user, or fork deduplication supplied the title. */
   readonly source: SessionTitleSource
 }
 ```
@@ -179,6 +183,23 @@ get(session: Session): SessionTitleSnapshot | undefined
  * @throws {Error} when the session is not live or the service is disposed.
  */
 rename(session: Session, title: string): SessionTitleSnapshot
+
+/**
+ * Deduplicate the title already inherited by a newly forked session. The
+ * accepted title carries the non-pinning `fork` source, so an all-prompts
+ * provider may revise it after a later child prompt. The complete numeric
+ * marker is reserved inside the configured UTF-8 limit before the stem is
+ * truncated. When a complete numeric marker cannot fit, a current-limit-normalized
+ * inherited title is reasserted so its provenance is still non-pinning.
+ * If the limit cannot hold even one inherited code point, no event is
+ * appended because session titles must remain non-empty.
+ * @param session - exact live fork child whose seeded title is incremented.
+ * @returns the accepted fork title, or `undefined` when the seed has no
+ * current title, the child already owns a later title, or the current limit
+ * cannot hold one inherited code point.
+ * @throws {Error} when the session is not a live seeded child or the service is disposed.
+ */
+increaseForkTitle(session: Session): SessionTitleSnapshot | undefined
 
 /**
  * Explicitly retry the registered provider, or materialize the built-in

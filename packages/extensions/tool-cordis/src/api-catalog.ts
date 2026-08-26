@@ -1559,6 +1559,13 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
         throws: ['{SessionTitleInvalidError} when the title normalizes to empty.', '{Error} when the session is not live or the service is disposed.'],
       },
       {
+        signature: 'increaseForkTitle(session: Session): SessionTitleSnapshot | undefined',
+        description: 'Deduplicate the title already inherited by a newly forked session. The accepted title carries the non-pinning `fork` source, so an all-prompts provider may revise it after a later child prompt. The complete numeric marker is reserved inside the configured UTF-8 limit before the stem is truncated. When a complete numeric marker cannot fit, a current-limit-normalized inherited title is reasserted so its provenance is still non-pinning. If the limit cannot hold even one inherited code point, no event is appended because session titles must remain non-empty.',
+        parameters: [{ name: 'session', description: 'exact live fork child whose seeded title is incremented.' }],
+        returns: 'the accepted fork title, or `undefined` when the seed has no current title, the child already owns a later title, or the current limit cannot hold one inherited code point.',
+        throws: ['{Error} when the session is not a live seeded child or the service is disposed.'],
+      },
+      {
         signature: 'async refresh(session: Session, signal?: AbortSignal): Promise<SessionTitleSnapshot | undefined>',
         description: 'Explicitly retry the registered provider, or materialize the built-in fallback when no provider is registered.',
         parameters: [{ name: 'session', description: 'exact live session to refresh.' }, { name: 'signal', description: 'optional caller cancellation.' }],
@@ -4307,7 +4314,7 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   },
   {
     name: 'SessionTitleSource',
-    declaration: 'export type SessionTitleSource = {\n    readonly kind: \'fallback\';\n} | {\n    readonly kind: \'provider\';\n    readonly provider: SessionTitleProviderId;\n    readonly model?: SessionTitleModelProvenance;\n} | {\n    readonly kind: \'user\';\n};',
+    declaration: 'export type SessionTitleSource = {\n    readonly kind: \'fallback\';\n} | {\n    readonly kind: \'provider\';\n    readonly provider: SessionTitleProviderId;\n    readonly model?: SessionTitleModelProvenance;\n} | {\n    readonly kind: \'user\';\n} | {\n    readonly kind: \'fork\';\n};',
   },
   {
     name: 'SessionTitleUserMessage',

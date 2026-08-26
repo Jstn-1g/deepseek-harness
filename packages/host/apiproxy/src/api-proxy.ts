@@ -2261,7 +2261,7 @@ export function createApiProxy(ctx: Context, defaults: ApiProxyDefaults): ApiPro
       },
 
       async fork(request) {
-        const { sessionId, atSeq } = request.payload
+        const { sessionId, atSeq, increaseTitle } = request.payload
         let source: SessionReadState
         try {
           source = await readSessionState(sessionId)
@@ -2319,8 +2319,9 @@ export function createApiProxy(ctx: Context, defaults: ApiProxyDefaults): ApiPro
         // it already carries. Now that no model-facing row sits in the host
         // plane, composing nothing would leave the child with no tools at all.
         const forkComposition = await composeAgent(resolveSessionPreset(source))
+        let child: Agent
         try {
-          await ctx.agents.create({
+          const handle = await ctx.agents.create({
             sessionId: childId,
             seed: events.slice(0, cut),
             meta: {
@@ -2334,12 +2335,30 @@ export function createApiProxy(ctx: Context, defaults: ApiProxyDefaults): ApiPro
             agentOptions: agentOptions(),
             setup: forkComposition.setup,
           })
+          child = handle.agent
         } catch (error: unknown) {
           return err(request, {
             code: 'internal',
             message: `failed to fork session "${sessionId}": ${String(error)}`,
             details: {},
           })
+        }
+        let forkTitle: { title: string; seq: number } | undefined
+        if (increaseTitle === true) {
+          const titles = ctx.get('sessionTitle')
+          if (titles !== undefined) {
+            try {
+              const accepted = titles.increaseForkTitle(child.session)
+              if (accepted !== undefined) {
+                forkTitle = { title: accepted.title, seq: accepted.eventSeq }
+              }
+            } catch (error: unknown) {
+              // The child is already published. Title deduplication is a
+              // presentation follow-up, so its failure must not make a retry
+              // create a second fork.
+              ctx.logger.warn(`session "${childId}": fork title update failed: ${String(error)}`)
+            }
+          }
         }
         // An ordinary source keeps its direct Workspace. A subagent source is
         // not listed there, so its ordinary fork joins the nearest owning
@@ -2355,7 +2374,10 @@ export function createApiProxy(ctx: Context, defaults: ApiProxyDefaults): ApiPro
             })
           }
         }
-        return ok(request, { sessionId: childId })
+        return ok(request, {
+          sessionId: childId,
+          ...(forkTitle === undefined ? {} : { forkTitle }),
+        })
       },
 
       async prompt(request) {

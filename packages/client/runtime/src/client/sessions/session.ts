@@ -335,10 +335,9 @@ export class Session implements SessionFace {
 
   /**
    * Rename: contract session.rename 1:1. On success settle the 'title'
-   * projection cell from the response's `{title, seq}` under the store's
-   * higher-seq-wins rule (the push frame arriving later is a no-op replay),
-   * so the list row and any useProjection('title') reader update without
-   * waiting for the mux frame.
+   * projection cell from the response's `{title, seq}` before resolution.
+   * The store's higher-seq-wins rule makes a push on either side of the
+   * response converge, so replaying the accepted seq is a no-op.
    * @param title - raw title text (the host normalizes acceptance).
    * @returns the rename result (normalized accepted title + title event seq).
    */

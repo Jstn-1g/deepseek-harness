@@ -37,6 +37,8 @@ const liveConfig = join(testsDir, '..', 'cordis.yml')
 const replayConfig = join(testsDir, '..', 'cordis.snapshot.yml')
 const minimalLiveConfig = join(testsDir, '..', 'minimal.cordis.yml')
 const minimalReplayConfig = join(testsDir, '..', 'minimal.snapshot.cordis.yml')
+const forkTitleLiveConfig = join(testsDir, 'fixtures', 'fork-title-source', 'cordis.yml')
+const forkTitleReplayConfig = join(testsDir, 'fixtures', 'fork-title-source', 'cordis.snapshot.yml')
 const runtimeBin = fileURLToPath(new URL('../../../packages/examples/jsonrpc-demo/src/bin.ts', import.meta.url))
 const repoTsconfig = fileURLToPath(new URL('../../../tsconfig.json', import.meta.url))
 
@@ -65,8 +67,10 @@ interface SdkScenario {
   prompt: string
   /** Fixed SDK session id, so fixtures and replay binding stay stable. */
   sessionId: string
-  /** How many child sessions the turn persists (subagent scenarios). */
+  /** How many child sessions the turn persists. */
   children: number
+  /** Require the ordinary subagent started/finished notification pair. */
+  expectedSubagentLifecycle?: boolean
   /** Optional scenario-specific live and replay compositions. */
   configs?: { live: string; replay: string }
   /** Environment overrides passed to the runtime subprocess. */
@@ -81,6 +85,8 @@ interface SdkScenario {
   expectedToolDescriptions?: Readonly<Record<string, string>>
   /** Expected runtime-context state in the real assembled request. */
   runtimeContext?: false | { includes: readonly string[]; excludes: readonly string[] }
+  /** Require an exact test-produced fork title event in both the log and SDK notification carrier. */
+  expectedForkTitleSource?: boolean
 }
 
 const SCENARIOS: SdkScenario[] = [
@@ -101,6 +107,7 @@ const SCENARIOS: SdkScenario[] = [
     prompt: "Use the subagent tool exactly once with description 'echo probe' and prompt: Reply with exactly: child answer 42. Then reply with the subagent's final answer verbatim.",
     sessionId: 'sdk-snapshot-subagent',
     children: 1,
+    expectedSubagentLifecycle: true,
   },
   {
     name: 'persistent-tools',
@@ -114,6 +121,14 @@ const SCENARIOS: SdkScenario[] = [
     expectedSystem: MINIMAL_SYSTEM_PROMPT,
     expectedToolDescriptions: { bash: MINIMAL_BASH_DESCRIPTION },
     runtimeContext: false,
+  },
+  {
+    name: 'fork-title-source',
+    prompt: 'Reply with exactly: SDK snapshot OK',
+    sessionId: 'sdk-snapshot-fork-title',
+    children: 1,
+    configs: { live: forkTitleLiveConfig, replay: forkTitleReplayConfig },
+    expectedForkTitleSource: true,
   },
 ]
 
@@ -212,9 +227,10 @@ function contextOfContents(contents: readonly string[]): NormalizeContext {
 async function hydrateReplayFixtures(scenario: SdkScenario, cwd: string): Promise<string[]> {
   const root = join(cwd, '.replay-fixtures')
   await mkdir(root, { recursive: true })
+  const jsonCwd = JSON.stringify(cwd).slice(1, -1)
   return Promise.all(fixtureFiles(scenario).map(async (source) => {
     const destination = join(root, basename(source))
-    await writeFile(destination, (await readFile(source, 'utf8')).replaceAll('{{cwd}}', cwd))
+    await writeFile(destination, (await readFile(source, 'utf8')).replaceAll('{{cwd}}', jsonCwd))
     return destination
   }))
 }
@@ -459,9 +475,39 @@ describe('TypeScript SDK snapshots over the jsonrpc runtime', () => {
           for (const clause of scenario.runtimeContext.includes) expect(system).not.toContain(clause)
         }
       }
-      if (scenario.children > 0) {
+      if (scenario.expectedSubagentLifecycle === true) {
         expect(notifications.some(n => n.method === 'subagent.started')).toBe(true)
         expect(notifications.some(n => n.method === 'subagent.finished')).toBe(true)
+      }
+      if (scenario.expectedForkTitleSource === true) {
+        const parent = ordered[0]
+        const child = ordered[1]
+        if (parent === undefined || child === undefined) {
+          throw new Error(`${scenario.name} has no canonical parent/child log pair`)
+        }
+        expect(child.header.parentSession).toBe(parent.header.id)
+        const seedLength = child.header.seedLength
+        if (typeof seedLength !== 'number') {
+          throw new Error(`${scenario.name} child has no numeric seed length`)
+        }
+        expect(seedLength).toBeGreaterThan(0)
+        const logged = child.content.trimEnd().split('\n')
+          .map(line => JSON.parse(line) as { type?: string; data?: unknown })
+          .filter(event => event.type === 'session/title')
+          .map(event => event.data)
+        const expected = {
+          title: 'Reply with exactly: SDK snapshot (1)',
+          messageSeqs: [],
+          source: { kind: 'fork' },
+        }
+        expect(logged).toContainEqual(expected)
+        const carried = notifications
+          .filter(notification => notification.method === 'session.event')
+          .filter(notification => notification.params.sessionId === child.header.id)
+          .map(notification => notification.params.event as { type?: string; data?: unknown })
+          .filter(event => event.type === 'session/title')
+          .map(event => event.data)
+        expect(carried).toContainEqual(expected)
       }
     })
   }

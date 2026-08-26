@@ -90,9 +90,10 @@ export interface ISessions {
    * @param opts - source session id, the optional event seq anchoring the
    *   cut (the boundary is the first turn/end at or after it; an in-log
    *   anchor in an open turn is unavailable rather than clipped backward),
-   *   and whether to increment an inherited durable title before resolving.
+   *   and whether the Host should apply its non-pinning fork-title policy from
+   *   the title inside the selected seed.
    * @returns the child session id.
-   * @throws when the fork fails, or when a requested child-title rename fails after creation.
+   * @throws when the fork fails.
    */
   fork(opts: { sessionId: SessionId; atSeq?: number; increaseTitle?: boolean }): Promise<SessionId>
   /**

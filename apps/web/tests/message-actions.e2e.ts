@@ -21,6 +21,7 @@ const SNAPSHOT_DIR = fileURLToPath(new URL('./snapshots/message-actions', import
 const SEED = fileURLToPath(new URL('./snapshots/seeded-history/seed.jsonl', import.meta.url))
 const UI_EXPECTED = join(SNAPSHOT_DIR, 'ui.expected.md')
 const FORK_EXPECTED = join(SNAPSHOT_DIR, 'fork.expected.md')
+const FORK_TITLE_EVENTS_EXPECTED = join(SNAPSHOT_DIR, 'fork-title-events.expected.json')
 const MODE = webSnapshotMode()
 const SEED_ID = 'message-actions-web-e2e'
 
@@ -178,8 +179,8 @@ describe('web e2e: message IconActions and clocks on settled history', () => {
       () => page.locator('[role="treeitem"][aria-selected="true"]').count(),
       { timeout: 10_000 },
     ).toBe(1)
-    // The child row is published before its inherited title rename settles;
-    // wait for that second RPC projection before freezing the ARIA tree.
+    // The Host applies fork title deduplication inside the fork operation,
+    // before its response; wait for that projection to reach the selected row.
     await expect.poll(
       () => page.locator('[role="treeitem"][aria-selected="true"]').textContent(),
       { timeout: 10_000 },
@@ -190,11 +191,34 @@ describe('web e2e: message IconActions and clocks on settled history', () => {
       scaffold.workspaceCwd,
     )
     await compareOrRefreshGolden(FORK_EXPECTED, tree, MODE)
+    const children = scaffold.ctx.agents.list()
+      .filter(agent => agent.session.header.parentSession !== undefined)
+    expect(children).toHaveLength(2)
+    const forkTitles = children.map((agent) => {
+      const event = agent.session.events.findLast(candidate => candidate.type === 'session/title')
+      if (event?.type !== 'session/title') {
+        throw new Error(`fork child "${agent.id}" has no durable title event`)
+      }
+      return {
+        title: event.data.title,
+        messageSeqs: event.data.messageSeqs,
+        source: event.data.source,
+      }
+    }).sort((left, right) => left.title.localeCompare(right.title, 'en'))
+    await compareOrRefreshGolden(
+      FORK_TITLE_EVENTS_EXPECTED,
+      JSON.stringify(forkTitles, null, 2),
+      MODE,
+    )
   })
 
   it.skipIf(MODE === 'record')('issued zero model calls and kept a closed inventory', async () => {
     expect(tripwire.pageErrors).toEqual([])
     expect(tripwire.warnings).toEqual([])
-    await assertFixtureInventory(SNAPSHOT_DIR, ['fork.expected.md', 'ui.expected.md'])
+    await assertFixtureInventory(SNAPSHOT_DIR, [
+      'fork-title-events.expected.json',
+      'fork.expected.md',
+      'ui.expected.md',
+    ])
   })
 })

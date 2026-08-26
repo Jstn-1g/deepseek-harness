@@ -204,19 +204,62 @@ describe('unary round trip', () => {
       .rejects.toThrow(/240 Unicode code points/)
   })
 
-  it('routes session fork with its optional cut anchor through the wire', async () => {
-    let seen: RpcRequest<{ sessionId: SessionId; atSeq?: number }> | undefined
+  it('routes session fork with its optional cut anchor and title policy through the wire', async () => {
+    let seen: RpcRequest<{ sessionId: SessionId; atSeq?: number; increaseTitle?: boolean }> | undefined
     const api = scriptedApi({
       sessions: {
         fork: (request) => {
           seen = request
-          return ok(request, { sessionId: sid('s-child') })
+          return ok(request, {
+            sessionId: sid('s-child'),
+            forkTitle: { title: 'Parent (1)', seq: 8 },
+          })
         },
       },
     })
-    const response = await client(api).sessions.fork({ sessionId: sid('s-parent'), atSeq: 7 })
-    expect(seen?.payload).toEqual({ sessionId: 's-parent', atSeq: 7 })
-    expect(response.result).toEqual({ ok: true, value: { sessionId: 's-child' } })
+    const response = await client(api).sessions.fork({
+      sessionId: sid('s-parent'), atSeq: 7, increaseTitle: true,
+    })
+    expect(seen?.payload).toEqual({ sessionId: 's-parent', atSeq: 7, increaseTitle: true })
+    expect(response.result).toEqual({
+      ok: true,
+      value: { sessionId: 's-child', forkTitle: { title: 'Parent (1)', seq: 8 } },
+    })
+  })
+
+  it('rejects a non-boolean session fork title policy before the implementation', async () => {
+    const fork = vi.fn((request: RpcRequest<unknown>) => ok(request, {
+      sessionId: sid('s-child'),
+    }))
+    const response = await client(scriptedApi({ sessions: { fork } })).sessions.fork({
+      sessionId: sid('s-parent'), increaseTitle: 'yes',
+    } as never)
+
+    expect(response.result.ok).toBe(false)
+    if (!response.result.ok) expect(response.result.error.code).toBe('bad-request')
+    expect(fork).not.toHaveBeenCalled()
+  })
+
+  it('rejects malformed fork-title projections at the client value boundary', async () => {
+    const malformed = [
+      { title: '', seq: 8 },
+      { title: 'Parent (1)', seq: -1 },
+      { title: 'Parent (1)', seq: 1.5 },
+    ]
+
+    for (const forkTitle of malformed) {
+      const api = scriptedApi({
+        sessions: {
+          fork: request => ok(request, {
+            sessionId: sid('s-child'),
+            forkTitle: forkTitle as never,
+          }),
+        },
+      })
+
+      await expect(client(api).sessions.fork({ sessionId: sid('s-parent') }))
+        .rejects.toThrow()
+    }
   })
 
   it('routes workspace rename, delete, and ordering through the wire', async () => {

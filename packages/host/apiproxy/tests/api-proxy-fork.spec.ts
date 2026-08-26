@@ -8,6 +8,7 @@ import { createUserMessage, ReasoningEffortId } from '@deepseek-ai/dsh-llm'
 import type { LlmCallConfig } from '@deepseek-ai/dsh-llm'
 import SessionStore from '@deepseek-ai/dsh-session'
 import type { Session, SessionEvent, SessionHeader, SessionId } from '@deepseek-ai/dsh-session'
+import SessionTitleService from '@deepseek-ai/dsh-session-title'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import UserQuestionService from '@deepseek-ai/dsh-user-questions'
 import type { Workspace } from '@deepseek-ai/dsh-workspace'
@@ -99,6 +100,115 @@ describe('sessions.fork', () => {
     ])
     expect(child?.header.parentSession).toBe(source.id)
     expect(child?.header.cwd).toBe('/proj')
+    await ctx.fiber.dispose()
+  })
+
+  it('deduplicates only the title inside the selected seed with a non-pinning source', async () => {
+    const ctx = await composed()
+    await ctx.plugin(SessionTitleService, {
+      fallbackMaxWords: 5,
+      fallbackMaxBytes: 40,
+      maxTitleBytes: 40,
+    })
+    const source = ctx.sessions.create(sid('session-titled-source'), { meta: { cwd: '/proj' } })
+    source.append('turn/start', { turn: 1 })
+    const firstPrompt = source.append('user/message', createUserMessage({
+      content: [{ type: 'text', text: 'first prompt' }],
+      source: { kind: 'user' },
+    }), { surfaceOp: 'append' })
+    source.append('turn/end', { turn: 1, reason: { kind: 'completed' } })
+    ctx.sessionTitle.rename(source, 'Parent')
+    source.append('turn/start', { turn: 2 })
+    source.append('user/message', createUserMessage({
+      content: [{ type: 'text', text: 'second prompt' }],
+      source: { kind: 'user' },
+    }), { surfaceOp: 'append' })
+    source.append('turn/end', { turn: 2, reason: { kind: 'completed' } })
+    ctx.sessionTitle.rename(source, 'Latest parent')
+    ctx.agents.register({ id: source.id, session: source, status: 'idle', ctx } as Agent)
+
+    const response = await api(ctx).sessions.fork(request({
+      sessionId: source.id,
+      atSeq: firstPrompt.seq,
+      increaseTitle: true,
+    }))
+
+    expect(response.result.ok).toBe(true)
+    if (!response.result.ok) return
+    const child = ctx.sessions.get(response.result.value.sessionId)
+    const accepted = ctx.sessionTitle.get(child!)
+    expect(accepted).toMatchObject({
+      title: 'Parent (1)',
+      messageSeqs: [],
+      source: { kind: 'fork' },
+    })
+    expect(response.result.value.forkTitle).toEqual({
+      title: 'Parent (1)',
+      seq: accepted?.eventSeq,
+    })
+    expect(child?.events.filter(event => event.type === 'session/title').map(event => event.data.title))
+      .toEqual(['Parent', 'Parent (1)'])
+    await ctx.fiber.dispose()
+  })
+
+  it('does not add a fork title when the selected seed has none or the title service is absent', async () => {
+    const withTitles = await composed()
+    await withTitles.plugin(SessionTitleService, {
+      fallbackMaxWords: 5,
+      fallbackMaxBytes: 40,
+      maxTitleBytes: 40,
+    })
+    const untitled = withTitles.sessions.create(sid('session-untitled-source'))
+    untitled.append('turn/start', { turn: 1 })
+    untitled.append('turn/end', { turn: 1, reason: { kind: 'completed' } })
+    withTitles.agents.register({ id: untitled.id, session: untitled, status: 'idle', ctx: withTitles } as Agent)
+    const untitledResponse = await api(withTitles).sessions.fork(request({
+      sessionId: untitled.id,
+      increaseTitle: true,
+    }))
+    expect(untitledResponse.result.ok).toBe(true)
+    if (untitledResponse.result.ok) {
+      expect(untitledResponse.result.value).not.toHaveProperty('forkTitle')
+      expect(withTitles.sessions.get(untitledResponse.result.value.sessionId)?.events
+        .some(event => event.type === 'session/title')).toBe(false)
+    }
+    await withTitles.fiber.dispose()
+
+    const withoutTitles = await composed()
+    const source = liveAgent(withoutTitles, 'session-no-title-service', 1)
+    source.append('session/title', { title: 'Persisted title', messageSeqs: [], source: { kind: 'user' } })
+    const absentResponse = await api(withoutTitles).sessions.fork(request({
+      sessionId: source.id,
+      increaseTitle: true,
+    }))
+    expect(absentResponse.result.ok).toBe(true)
+    if (absentResponse.result.ok) {
+      expect(absentResponse.result.value).not.toHaveProperty('forkTitle')
+      expect(withoutTitles.sessions.get(absentResponse.result.value.sessionId)?.events
+        .filter(event => event.type === 'session/title').map(event => event.data.title))
+        .toEqual(['Persisted title'])
+    }
+    await withoutTitles.fiber.dispose()
+  })
+
+  it('keeps a published fork successful when title deduplication throws', async () => {
+    const ctx = await composed()
+    const source = liveAgent(ctx, 'session-title-failure', 1)
+    source.append('session/title', { title: 'Parent', messageSeqs: [], source: { kind: 'user' } })
+    const warn = vi.spyOn(ctx.logger, 'warn').mockImplementation(() => undefined)
+    ctx.provide('sessionTitle', {
+      increaseForkTitle: vi.fn(() => { throw new Error('title service reloaded') }),
+    } as never)
+
+    const response = await api(ctx).sessions.fork(request({
+      sessionId: source.id,
+      increaseTitle: true,
+    }))
+
+    expect(response.result.ok).toBe(true)
+    if (response.result.ok) expect(response.result.value).not.toHaveProperty('forkTitle')
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining('fork title update failed'))
+    warn.mockRestore()
     await ctx.fiber.dispose()
   })
 

@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Callable
 
 if TYPE_CHECKING:
-    from deepseek_harness import RunResult
+    from deepseek_harness import Notification, RunResult
 
 
 EXPECTED_TEXT = "runtime smoke ok"
@@ -47,22 +47,44 @@ SNAPSHOT_SESSION_ID = "advanced-executable"
 SNAPSHOT_DIRECT_CHILD_PROMPT = "Reply with exactly DIRECT_CHILD_OK and nothing else."
 SNAPSHOT_WORKFLOW_CHILD_PROMPT = "Reply with exactly WORKFLOW_CHILD_OK and nothing else."
 SNAPSHOT_FINAL_TEXT = "ADVANCED_EXECUTABLE_OK"
+SNAPSHOT_FORK_SOURCE_ID = "advanced-fork-source"
+SNAPSHOT_FORK_CHILD_ID = "advanced-fork-child"
+SNAPSHOT_FORK_SOURCE_TITLE = "Python SDK fork carrier"
+SNAPSHOT_FORK_TITLE = f"{SNAPSHOT_FORK_SOURCE_TITLE} (1)"
 SNAPSHOT_PLUGIN_CODE = """\
-return (ctx) => {
-  harness.registerTool(ctx, harness.defineTool({
-    name: 'snapshot_double',
-    description: 'Double a number for executable snapshot verification.',
-    parameters: { value: { type: 'number', required: true } },
-    output: {
-      schema: { type: 'number' },
-      render(_args, value) {
-        return [{ type: 'text', text: String(value) }]
-      }
-    },
-    async execute(args) {
-      return args.value * 2
+return {
+  name: 'advanced-python-sdk-snapshot',
+  inject: ['agents', 'sessions', 'sessionTitle'],
+  apply(ctx) {
+    const initiator = ctx.agents.requireInitiator()
+    if (initiator.session.id !== 'advanced-executable') {
+      throw new Error('advanced snapshot dynamic Plugin has the wrong initiator')
     }
-  }))
+    const source = ctx.sessions.create('advanced-fork-source')
+    ctx.sessionTitle.rename(source, 'Python SDK fork carrier')
+    const child = ctx.sessions.fork(source, undefined, 'advanced-fork-child')
+    const accepted = ctx.sessionTitle.increaseForkTitle(child)
+    if (accepted === undefined
+      || accepted.title !== 'Python SDK fork carrier (1)'
+      || accepted.source.kind !== 'fork'
+      || accepted.messageSeqs.length !== 0) {
+      throw new Error('advanced snapshot failed to create exact fork-title provenance')
+    }
+    harness.registerTool(ctx, harness.defineTool({
+      name: 'snapshot_double',
+      description: 'Double a number for executable snapshot verification.',
+      parameters: { value: { type: 'number', required: true } },
+      output: {
+        schema: { type: 'number' },
+        render(_args, value) {
+          return [{ type: 'text', text: String(value) }]
+        }
+      },
+      async execute(args) {
+        return args.value * 2
+      }
+    }))
+  }
 }
 """
 SNAPSHOT_WORKFLOW_SCRIPT = (
@@ -73,7 +95,14 @@ SNAPSHOT_WORKFLOW_SCRIPT = (
 ADVANCED_SNAPSHOT_DIRECTORY = (
     Path(__file__).resolve().parent / "snapshots" / "python-sdk-single-exe" / "advanced"
 )
-ADVANCED_SNAPSHOT_FILENAMES = ("result.json", "session.jsonl", "session.1.jsonl", "session.2.jsonl")
+ADVANCED_SNAPSHOT_FILENAMES = (
+    "result.json",
+    "session.jsonl",
+    "session.1.jsonl",
+    "session.2.jsonl",
+    "session.3.jsonl",
+    "session.4.jsonl",
+)
 MINIMAL_SNAPSHOT_DIRECTORY = (
     Path(__file__).resolve().parent / "snapshots" / "python-sdk-single-exe" / "minimal"
 )
@@ -884,7 +913,15 @@ def smoke_sdk_snapshot(base_url: str, executable: Path, update_snapshots: bool) 
             base_url=base_url,
             request_timeout_seconds=60,
         ) as harness:
-            result = harness.run(SNAPSHOT_PROMPT, session_id=SNAPSHOT_SESSION_ID)
+            with harness.client.subscribe_notifications(
+                lambda notification: (
+                    notification.method == "session.event"
+                    and notification.payload.get("sessionId") == SNAPSHOT_FORK_CHILD_ID
+                )
+            ) as fork_subscription:
+                result = harness.run(SNAPSHOT_PROMPT, session_id=SNAPSHOT_SESSION_ID)
+                fork_notifications = []
+                fork_subscription.drain(fork_notifications.append)
 
         assert result.final_response == SNAPSHOT_FINAL_TEXT, result.final_response
         methods = [notification.method for notification in result.notifications]
@@ -895,15 +932,67 @@ def smoke_sdk_snapshot(base_url: str, executable: Path, update_snapshots: bool) 
 
         logs = read_session_logs(sessions)
         child_ids = snapshot_child_ids(result)
-        expected_ids = {SNAPSHOT_SESSION_ID, *child_ids}
+        expected_ids = {
+            SNAPSHOT_SESSION_ID,
+            SNAPSHOT_FORK_SOURCE_ID,
+            SNAPSHOT_FORK_CHILD_ID,
+            *child_ids,
+        }
         if set(logs) != expected_ids:
-            raise AssertionError(f"advanced snapshot expected parent plus two child logs: {sorted(logs)}")
+            raise AssertionError(
+                f"advanced snapshot expected parent, two agent children, and fork source/child logs: {sorted(logs)}"
+            )
         if "DIRECT_CHILD_OK" not in render_jsonl(logs[child_ids[0]]):
             raise AssertionError("first advanced child log has no direct-subagent result")
         if "WORKFLOW_CHILD_OK" not in render_jsonl(logs[child_ids[1]]):
             raise AssertionError("second advanced child log has no workflow-subagent result")
 
-        files = build_snapshot_files(result, logs, child_ids, root)
+        fork_log_ids = [
+            session_id
+            for session_id, records in logs.items()
+            if any(is_fork_title_event(record) for record in records)
+        ]
+        if fork_log_ids != [SNAPSHOT_FORK_CHILD_ID]:
+            raise AssertionError(f"advanced snapshot has unexpected fork-title logs: {fork_log_ids}")
+        fork_header = logs[SNAPSHOT_FORK_CHILD_ID][0]
+        if (
+            fork_header.get("parentSession") != SNAPSHOT_FORK_SOURCE_ID
+            or fork_header.get("seedLength") != 1
+        ):
+            raise AssertionError(f"advanced snapshot fork child has non-canonical lineage: {fork_header}")
+        expected_fork_data = {
+            "title": SNAPSHOT_FORK_TITLE,
+            "messageSeqs": [],
+            "source": {"kind": "fork"},
+        }
+        persisted_fork_events = [
+            record
+            for record in logs[SNAPSHOT_FORK_CHILD_ID]
+            if is_fork_title_event(record)
+        ]
+        if (
+            len(persisted_fork_events) != 1
+            or persisted_fork_events[0].get("data") != expected_fork_data
+        ):
+            raise AssertionError(
+                f"advanced snapshot persisted no exact fork-title event: {persisted_fork_events}"
+            )
+        carried_fork_events = [
+            notification.payload.get("event")
+            for notification in fork_notifications
+            if notification.method == "session.event"
+        ]
+        carried_fork_event = carried_fork_events[0] if len(carried_fork_events) == 1 else None
+        if (
+            not isinstance(carried_fork_event, dict)
+            or carried_fork_event.get("type") != "session/title"
+            or carried_fork_event.get("data") != expected_fork_data
+        ):
+            raise AssertionError(
+                f"advanced snapshot Python SDK carrier has no exact fork-title event: {carried_fork_events}"
+            )
+
+        files = build_snapshot_files(result, logs, child_ids, fork_notifications, root)
         compare_snapshot_files(
             files, update_snapshots, ADVANCED_SNAPSHOT_DIRECTORY, ADVANCED_SNAPSHOT_FILENAMES,
         )
@@ -1063,6 +1152,18 @@ def read_session_logs(sessions: Path) -> dict[str, list[dict[str, object]]]:
     return logs
 
 
+def is_fork_title_event(record: dict[str, object]) -> bool:
+    """Return whether one persisted record carries exact fork-title provenance."""
+    if record.get("type") != "session/title":
+        return False
+    data = record.get("data")
+    return (
+        isinstance(data, dict)
+        and data.get("messageSeqs") == []
+        and data.get("source") == {"kind": "fork"}
+    )
+
+
 def snapshot_child_ids(result: "RunResult") -> list[str]:
     """Return the two child session ids in their SDK notification order."""
     child_ids: list[str] = []
@@ -1157,15 +1258,20 @@ def build_snapshot_files(
     result: "RunResult",
     logs: dict[str, list[dict[str, object]]],
     child_ids: list[str],
+    fork_notifications: list["Notification"],
     cwd: Path,
 ) -> dict[str, str]:
-    """Render the SDK result and three persisted logs into stable expected outputs."""
+    """Render the SDK result and five persisted logs into stable expected outputs."""
     replacements = [(str(cwd), "{{cwd}}"), (SNAPSHOT_SESSION_ID, "{{parent}}")]
     replacements.append((snapshot_workflow_run_id(result), "{{workflow-run}}"))
     for index, child_id in enumerate(child_ids, start=1):
         replacements.append((child_id, f"{{{{child-{index}}}}}"))
         agent_id = snapshot_agent_id(result, child_id)
         replacements.append((agent_id, f"{{{{agent-{index}}}}}"))
+    replacements.extend([
+        (SNAPSHOT_FORK_SOURCE_ID, "{{fork-source}}"),
+        (SNAPSHOT_FORK_CHILD_ID, "{{fork-child}}"),
+    ])
     replacements.sort(key=lambda pair: len(pair[0]), reverse=True)
 
     result_value = {
@@ -1175,6 +1281,10 @@ def build_snapshot_files(
         "notifications": [
             {"method": notification.method, "payload": notification.payload}
             for notification in result.notifications
+        ],
+        "fork_title_notifications": [
+            {"method": notification.method, "payload": notification.payload}
+            for notification in fork_notifications
         ],
         "session_root": result.session_root,
     }
@@ -1193,6 +1303,18 @@ def build_snapshot_files(
                 normalize_snapshot_value(record, replacements) for record in logs[child_id]
             ])
         )
+    files["session.3.jsonl"] = render_jsonl(
+        project_session_snapshot([
+            normalize_snapshot_value(record, replacements)
+            for record in logs[SNAPSHOT_FORK_SOURCE_ID]
+        ])
+    )
+    files["session.4.jsonl"] = render_jsonl(
+        project_session_snapshot([
+            normalize_snapshot_value(record, replacements)
+            for record in logs[SNAPSHOT_FORK_CHILD_ID]
+        ])
+    )
     return files
 
 

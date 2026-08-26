@@ -1,0 +1,11 @@
+# Test-only carrier composition. The production runtime remains unchanged; this
+# insert emits the fork-title source that the public SDK request map cannot
+# initiate, while every session/notification byte still crosses the real SDK.
+- id: base
+  name: '@deepseek-ai/cordis-plugin-include'
+  config:
+    path: ../../../cordis.yml
+    patches:
+      - insert:
+          - id: fork-title-source-snapshot-producer
+            name: './tests/fixtures/fork-title-source/fork-title-producer.ts'

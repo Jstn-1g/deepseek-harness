@@ -336,10 +336,17 @@ export interface SessionsApi {
    * title. Reading the source uses attached state or persistence inspection
    * without acquiring an Agent. Workspace attachment follows the source
    * directly, or the nearest workspace-owning ancestor when the source is a
-   * subagent.
+   * subagent. `increaseTitle` asks the Host title service to apply its
+   * non-pinning fork-title policy from the title inside that exact seed; it has
+   * no effect when the seed has no title, no title service is mounted, or the
+   * configured byte limit cannot preserve any inherited title code point.
    */
-  fork(request: RpcRequest<{ sessionId: SessionId; atSeq?: number }>):
-  Promise<RpcResponse<{ sessionId: SessionId }>>
+  fork(request: RpcRequest<{ sessionId: SessionId; atSeq?: number; increaseTitle?: boolean }>):
+  Promise<RpcResponse<{
+    sessionId: SessionId
+    /** Host-accepted fork title projection, returned so the caller need not race the push frame. */
+    forkTitle?: { title: string; seq: number }
+  }>>
 
   /**
    * Sends text and temporary image bytes to an ordinary session Agent after durable host admission.

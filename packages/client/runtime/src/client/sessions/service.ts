@@ -175,24 +175,6 @@ function displayTitleOf(title: string | undefined, cwd: string | undefined, id: 
   return id
 }
 
-/**
- * Increment a trailing fork number while preserving its half-width or
- * full-width parentheses; an unnumbered title starts with ` (1)`.
- * @param title - source session's durable title.
- * @returns the title assigned to the fork child.
- */
-function increasedForkTitle(title: string): string {
-  const ascii = /^(.*?)\((\d+)\)$/u.exec(title)
-  if (ascii?.[1] !== undefined && ascii[2] !== undefined) {
-    return `${ascii[1]}(${BigInt(ascii[2]) + 1n})`
-  }
-  const fullWidth = /^(.*?)（(\d+)）$/u.exec(title)
-  if (fullWidth?.[1] !== undefined && fullWidth[2] !== undefined) {
-    return `${fullWidth[1]}（${BigInt(fullWidth[2]) + 1n}）`
-  }
-  return `${title} (1)`
-}
-
 interface ScopeRecord {
   fiber: Fiber
   ctx: AgentContext
@@ -496,39 +478,29 @@ export class SessionRuntime implements ISessions {
    * @param opts - source session id, the optional event seq anchoring the
    *   cut (the boundary is the first turn/end at or after it; an in-log
    *   anchor in an open turn is unavailable rather than clipped backward),
-   *   and whether to increment an inherited durable title before resolving.
+   *   and whether the Host should increment an inherited durable title before resolving.
    *   A fractional anchor floors to a real event seq: the frozen nodes of an
    *   interrupted turn carry flow-ordering seqs between two events, and the
    *   wire takes integers only.
    * @returns the child session id.
    * @throws {SessionForkError} with the source id.
-   * @throws {Error} when a requested child-title rename fails after creation.
    */
   async fork(opts: {
     sessionId: SessionId
     atSeq?: number
     increaseTitle?: boolean
   }): Promise<SessionId> {
-    const sourceTitle = opts.increaseTitle
-      ? this.list.getSnapshot().byId[opts.sessionId]?.title
-      : undefined
     const result = await this.manager.fork({
       sessionId: opts.sessionId,
       // Flooring lands inside the anchor's own turn (every turn opens with a
       // turn/start), so the host's first-turn/end-at-or-after cut still ends
       // on that turn — never clipped back to the previous one.
       ...(opts.atSeq === undefined ? {} : { atSeq: Math.floor(opts.atSeq) }),
+      ...(opts.increaseTitle === undefined ? {} : { increaseTitle: opts.increaseTitle }),
     })
     if (!result.ok) throw new SessionForkError(result.error, opts.sessionId)
     this.projectList()
-    const childId = result.value.sessionId
-    if (sourceTitle !== undefined) {
-      const child = this.binding(childId)?.session
-      if (child === undefined) throw new Error(`fork child "${childId}" is not locally addressable`)
-      const renamed = await child.rename(increasedForkTitle(sourceTitle))
-      if (!renamed.ok) throw new Error(`fork child rename failed: ${renamed.error.code}: ${renamed.error.message}`)
-    }
-    return childId
+    return result.value.sessionId
   }
 
   /**

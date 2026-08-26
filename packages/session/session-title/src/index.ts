@@ -20,7 +20,7 @@ import type {} from '@deepseek-ai/dsh-session-projection'
 // module edge in the emitted index.d.ts, so aggregate programs consuming the
 // declarations still receive the SessionProjectionMap merge.
 export type * from './types.ts'
-import { fallbackSessionTitle, normalizeSessionTitle } from './normalize.ts'
+import { fallbackSessionTitle, normalizeSessionTitle, truncateTitleUtf8 } from './normalize.ts'
 
 export { fallbackSessionTitle, normalizeSessionTitle, truncateTitleUtf8 } from './normalize.ts'
 
@@ -56,14 +56,18 @@ export type SessionTitleSource =
     /** Explicit user rename: pins the title — automatic generation stops scheduling. */
     readonly kind: 'user'
   }
+  | {
+    /** Host-assigned fork deduplication: automatic generation remains eligible. */
+    readonly kind: 'fork'
+  }
 
 /** Payload of the log-only `session/title` event. */
 export interface SessionTitleEventData {
   /** Normalized non-empty title text. */
   readonly title: string
-  /** Exact human `user/message` seqs used to derive this title; empty for an explicit user rename. */
+  /** Exact human `user/message` seqs used to derive this title; empty for direct user or fork assignment. */
   readonly messageSeqs: number[]
-  /** Whether the built-in fallback, a registered provider, or the user supplied the title. */
+  /** Whether fallback, a provider, the user, or fork deduplication supplied the title. */
   readonly source: SessionTitleSource
 }
 
@@ -210,9 +214,58 @@ function copySessionTitleSource(source: SessionTitleSource): SessionTitleSource 
       ...(source.model === undefined ? {} : { model: { ...source.model } }),
     }
     case 'user': return { kind: 'user' }
+    case 'fork': return { kind: 'fork' }
     /* v8 ignore next -- closed-union exhaustiveness guard */
     default: return assertNever(source, 'SessionTitleSource')
   }
+}
+
+/** Split a normalized title into its stem and the next fork marker. */
+function forkTitleParts(title: string): { stem: string; separator: string; marker: string } {
+  const ascii = /^(.*?)(\s*)\((\d+)\)$/u.exec(title)
+  if (ascii?.[1] !== undefined && ascii[2] !== undefined && ascii[3] !== undefined) {
+    return {
+      stem: ascii[1],
+      separator: ascii[2],
+      marker: `(${BigInt(ascii[3]) + 1n})`,
+    }
+  }
+  const fullWidth = /^(.*?)(\s*)（(\d+)）$/u.exec(title)
+  if (fullWidth?.[1] !== undefined && fullWidth[2] !== undefined && fullWidth[3] !== undefined) {
+    return {
+      stem: fullWidth[1],
+      separator: fullWidth[2],
+      marker: `（${BigInt(fullWidth[3]) + 1n}）`,
+    }
+  }
+  return { stem: title, separator: ' ', marker: '(1)' }
+}
+
+/** Increment a fork marker, or retain a bounded inherited title when no complete marker can fit. */
+function increasedForkTitle(title: string, maxBytes: number): string | undefined {
+  const { stem, separator, marker } = forkTitleParts(title)
+  const markerBytes = Buffer.byteLength(marker, 'utf8')
+  // A supported tiny title budget can be smaller than even `(1)`. Reassert a
+  // CURRENT-limit-normalized inherited title with fork provenance instead of
+  // leaving its user source pinned merely because visible deduplication is
+  // impossible. A config shrink can make the seeded value too large, while a
+  // cap smaller than one inherited code point can leave no valid non-empty
+  // title to append at all.
+  if (markerBytes > maxBytes) {
+    const retained = normalizeSessionTitle(title, maxBytes)
+    return retained.length === 0 ? undefined : retained
+  }
+  const separatorBytes = Buffer.byteLength(separator, 'utf8')
+  const separatedBudget = maxBytes - markerBytes - separatorBytes
+  const separatedStem = separatedBudget > 0
+    ? truncateTitleUtf8(stem, separatedBudget).trimEnd()
+    : ''
+  if (separatedStem.length > 0) return `${separatedStem}${separator}${marker}`
+  const stemBudget = maxBytes - markerBytes
+  const compactStem = stemBudget > 0
+    ? truncateTitleUtf8(stem, stemBudget).trimEnd()
+    : ''
+  return `${compactStem}${marker}`
 }
 
 /** Service-owned resolved limits. */
@@ -380,6 +433,48 @@ export class SessionTitleService extends Service {
     const snapshot = this.get(session)
     /* v8 ignore next -- unreachable: the append above just committed a session/title event. */
     if (snapshot === undefined) throw new Error('renamed title failed to fold')
+    return snapshot
+  }
+
+  /**
+   * Deduplicate the title already inherited by a newly forked session. The
+   * accepted title carries the non-pinning `fork` source, so an all-prompts
+   * provider may revise it after a later child prompt. The complete numeric
+   * marker is reserved inside the configured UTF-8 limit before the stem is
+   * truncated. When a complete numeric marker cannot fit, a current-limit-normalized
+   * inherited title is reasserted so its provenance is still non-pinning.
+   * If the limit cannot hold even one inherited code point, no event is
+   * appended because session titles must remain non-empty.
+   * @param session - exact live fork child whose seeded title is incremented.
+   * @returns the accepted fork title, or `undefined` when the seed has no
+   * current title, the child already owns a later title, or the current limit
+   * cannot hold one inherited code point.
+   * @throws {Error} when the session is not a live seeded child or the service is disposed.
+   */
+  increaseForkTitle(session: Session): SessionTitleSnapshot | undefined {
+    this.assertServiceActive()
+    if (this.ctx.sessions.get(session.id) !== session) {
+      throw new Error(`session "${session.id}" is not live in this store`)
+    }
+    const seedLength = session.header.seedLength
+    if (session.header.parentSession === undefined || seedLength === undefined
+      || seedLength > session.firstLiveSeq) {
+      throw new Error(`session "${session.id}" is not a seeded fork child`)
+    }
+    const current = this.get(session)
+    if (current === undefined || current.eventSeq >= seedLength) return undefined
+    const title = increasedForkTitle(current.title, this.config.maxTitleBytes)
+    if (title === undefined) return undefined
+    const state = this.stateFor(session)
+    this.supersede(state, 'fork title superseded automatic title generation')
+    session.append('session/title', {
+      title,
+      messageSeqs: [],
+      source: { kind: 'fork' },
+    })
+    const snapshot = this.get(session)
+    /* v8 ignore next -- unreachable: the append above just committed a session/title event. */
+    if (snapshot === undefined) throw new Error('fork title failed to fold')
     return snapshot
   }
 

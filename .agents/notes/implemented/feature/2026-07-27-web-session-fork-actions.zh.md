@@ -12,7 +12,7 @@ Session store 已提供按完成轮前缀创建子会话的 fork 原语，但 We
 
 本决策中的消息资格部分由[已完成轮次尾部决策](../bug-fix/2026-08-02-message-fork-actions-require-completed-turn-tail.zh.md)收紧；共享运行时操作、注入归属、标题处理和同级列表决策仍然有效。
 
-Web 的 session 行菜单与消息 IconActions 共用 client runtime 的 `sessions.fork` 操作。Session 行传 `{ sessionId, increaseTitle: true }`，因此在源会话最后一个已完成轮次处分支；符合条件且位于已完成轮次尾部的消息传 `{ sessionId, atSeq: node.seq, increaseTitle: true }`，因此在以该消息结束的轮次处分支。`increaseTitle` 只由 client 消费：子会话进入本地列表后，client 把源会话持久化标题尾部的 `(N)` 或 `（N）` 递增并保留括号样式，无编号时追加 ` (1)`，没有持久化标题时不改名；Host fork 请求仍只有 `sessionId` 与可选的 `atSeq`。改名成功后调用方才打开子会话；fork 或改名失败时保持源会话与当前选择不变，改名失败时已创建的子会话仍留在列表中。
+Web 的 session 行菜单与消息 IconActions 共用 client runtime 的 `sessions.fork` 操作。Session 行传 `{ sessionId, increaseTitle: true }`，因此在源会话最后一个已完成轮次处分支；符合条件且位于已完成轮次尾部的消息传 `{ sessionId, atSeq: node.seq, increaseTitle: true }`，因此在以该消息结束的轮次处分支。client 会把 `increaseTitle` 作为 Host fork 策略转发。Host 创建精确的所选种子子会话后，标题服务会尝试在配置的 UTF-8 字节上限内，从该种子内的标题递增尾部 `(N)` 或 `（N）` 并保留括号样式，无编号时追加 ` (1)`。若标记无法容纳，则可改为重申非空且受限的继承标题；若连继承标题一个代码点也无法容纳，则不新增修订。任何被接受的结果都会记录为不钉住标题、来源为 `fork` 的修订，并与事件 seq 一同返回，使 client 无论推送帧是否先到，都能在 fork 完成前结算同一按 seq 高者胜的投影；种子没有标题或未挂载标题服务时同样不执行操作。子会话发布后的标题策略失败会记录警告，但不会拒绝 fork，从而避免重试再创建一个子会话。fork 成功且子会话可在本地寻址后，调用方才打开它；被拒绝的 fork 会保持源会话与当前选择不变。
 
 `forkAt(seq)` 只在 ui-conversation 的 apply 注入层接触 session 服务，消息组件只回传事件 `seq`。Session 行同理只通过 ui-workspace 的注入回调发起操作；两个呈现包都不持有 session mutation 状态，也不复制 host 的边界求值。
 
@@ -32,4 +32,4 @@ Session lineage 不投影成列表层级。WorkSpace 模式按 `WorkspaceView.se
 
 用户可从 session 行或符合条件的已完成轮次尾部消息创建分支，两处最终走同一个 runtime/host 操作；消息点位保留精确事件边界，列表点位保留「最新完成轮」快捷语义。连续 fork 的标题按 `(1)`、`(2)` 递增，而不是重复追加 `(1)`；全角括号标题保持全角样式。所有 fork 子会话立即作为普通同级行出现，列表不再需要 session 展开状态、递归节点或 twist 控件。
 
-Fork 与子会话改名失败都保持静默并保留源选择，避免一个派生操作破坏当前阅读位置；该取舍也意味着 UI 暂不提供失败原因或重试入口。包级测试固定符合条件的消息 `seq` 转发、标题递增与同级列表派生，`apps/web/tests/message-actions.e2e.ts` 通过装配后的应用执行 assistant 消息分支与 session 行菜单分支。
+Fork 失败会保持静默并保留源选择，避免一个派生操作破坏当前阅读位置；该取舍也意味着 UI 暂不提供失败原因或重试入口。Host 所容纳的标题策略失败会让已发布的 fork 保持成功，不会让隐藏的子会话滞留在一个被拒绝的 promise 后面。包级测试固定符合条件的消息 `seq` 转发与 Host 策略转发；`apps/web/tests/message-actions.e2e.ts` 通过装配后的应用执行 assistant 消息分支与 session 行菜单分支，并固定最终不钉住标题的事件。

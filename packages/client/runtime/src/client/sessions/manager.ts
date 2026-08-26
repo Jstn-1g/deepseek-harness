@@ -574,22 +574,35 @@ export class SessionManager {
    * child carries the source's history, so it is never blank; lineage rides
    * parentSessionId so the list nests it under its source. A child published
    * before Workspace attachment fails is also reconciled into the list.
-   * @param opts - source session and the optional seq anchoring the cut.
-   * @returns the fork result (the child session id).
+   * @param opts - source session, optional seq anchoring the cut, and Host-owned title deduplication policy.
+   * @returns the fork result: child session id plus the accepted fork-title
+   * projection when Host-owned title deduplication succeeded.
    */
   async fork(
-    opts: { sessionId: SessionId; atSeq?: number },
-  ): Promise<RpcResult<{ sessionId: SessionId }>> {
+    opts: { sessionId: SessionId; atSeq?: number; increaseTitle?: boolean },
+  ): Promise<RpcResult<{
+    sessionId: SessionId
+    forkTitle?: { title: string; seq: number }
+  }>> {
     try {
       const source = this.summaries.find(s => s.sessionId === opts.sessionId)
       const { result } = await this.api.sessions.fork({
         sessionId: opts.sessionId,
         ...opts.atSeq === undefined ? {} : { atSeq: opts.atSeq },
+        ...opts.increaseTitle === undefined ? {} : { increaseTitle: opts.increaseTitle },
       })
       const childId = result.ok
         ? result.value.sessionId
         : workspaceAttachSessionId(result.error)
       if (childId !== undefined) {
+        // The Host committed this title before answering. Apply the same
+        // projection cell before fork() resolves; higher-seq-wins makes a
+        // push on either side of the response converge, with replay a no-op.
+        if (result.ok && result.value.forkTitle !== undefined) {
+          this.projectionStore(childId).apply(
+            'title', result.value.forkTitle.title, result.value.forkTitle.seq,
+          )
+        }
         this.recordMutation({ kind: 'upsert', summary: {
           sessionId: childId, updatedAt: Date.now(), running: false, blank: false,
           parentSessionId: opts.sessionId,

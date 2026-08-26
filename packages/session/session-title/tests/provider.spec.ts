@@ -48,7 +48,7 @@ function appendRoute(session: ReturnType<Context['sessions']['create']>, reason:
 }
 
 describe('SessionTitleService Provider lifecycle', () => {
-  it('inherits title events across forks, skips first-prompt retitling, and lets all-messages update later', async () => {
+  it('keeps a fork title through first-prompt cadence and lets all-messages revise it later', async () => {
     const ctx = new Context()
     await ctx.plugin(SessionStore)
     await ctx.plugin(SessionTitleService, CONFIG)
@@ -58,12 +58,18 @@ describe('SessionTitleService Provider lifecycle', () => {
     })
     const inheritedMessage = appendHumanPrompt(parent, 'Inherited title prompt')
     await settle()
+    ctx.sessionTitle.rename(parent, 'Parent')
     parent.append('turn/end', { turn: 1, reason: { kind: 'completed' } })
 
     const child = ctx.sessions.fork(parent, undefined, SessionId('title-child'))
     expect(ctx.sessionTitle.get(child)).toEqual(ctx.sessionTitle.get(parent))
-    expect(child.events.find(event => event.type === 'session/title'))
-      .toEqual(parent.events.find(event => event.type === 'session/title'))
+    expect(child.events.findLast(event => event.type === 'session/title'))
+      .toEqual(parent.events.findLast(event => event.type === 'session/title'))
+    expect(ctx.sessionTitle.increaseForkTitle(child)).toMatchObject({
+      title: 'Parent (1)',
+      messageSeqs: [],
+      source: { kind: 'fork' },
+    })
 
     const firstGenerate = vi.fn(async (request: SessionTitleProviderRequest) => ({
       title: 'Should not run',
@@ -83,6 +89,7 @@ describe('SessionTitleService Provider lifecycle', () => {
     await settle()
     child.append('turn/end', { turn: 2, reason: { kind: 'completed' } })
     expect(firstGenerate).not.toHaveBeenCalled()
+    expect(ctx.sessionTitle.get(child)?.title).toBe('Parent (1)')
     await disposeFirst()
 
     const allGenerate = vi.fn(async (request: SessionTitleProviderRequest) => ({
@@ -109,7 +116,7 @@ describe('SessionTitleService Provider lifecycle', () => {
       messageSeqs: [inheritedMessage.seq, childMessage.seq, latestMessage.seq],
       source: { kind: 'provider', provider: SessionTitleProviderId('fork-all') },
     })
-    expect(ctx.sessionTitle.get(parent)?.title).toBe('Inherited title prompt')
+    expect(ctx.sessionTitle.get(parent)?.title).toBe('Parent')
   })
 
   it('runs a first-prompt provider once after the routed request and retries only through refresh', async () => {

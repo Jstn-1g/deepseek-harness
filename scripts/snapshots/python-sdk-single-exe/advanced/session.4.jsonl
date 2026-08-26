@@ -1,0 +1,4 @@
+{"type":"session","version":0,"id":"{{fork-child}}","createdAt":0,"parentSession":"{{fork-source}}","seedLength":1,"delegationDepth":0}
+{"type":"session/title","data":{"title":"Python SDK fork carrier","messageSeqs":[],"source":{"kind":"user"}}}
+{"type":"session/end-seed","data":{}}
+{"type":"session/title","data":{"title":"Python SDK fork carrier (1)","messageSeqs":[],"source":{"kind":"fork"}}}

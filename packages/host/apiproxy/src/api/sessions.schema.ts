@@ -127,15 +127,20 @@ export const sessionRenameValueSchema = z.object({
   seq: z.number().int().nonnegative(),
 }) satisfies z.ZodType<Wire<ResponseValue<'session.rename'>>>
 
-/** session.fork request payload (atSeq anchors the completed-turn cut). */
+/** session.fork request payload (atSeq anchors the cut; increaseTitle deduplicates the seeded title). */
 export const sessionForkRequestSchema = z.object({
   sessionId: sessionIdSchema,
   atSeq: z.number().int().nonnegative().optional(),
+  increaseTitle: z.boolean().optional(),
 }) satisfies z.ZodType<Wire<RequestPayload<'session.fork'>>>
 
-/** session.fork response value (the child session id). */
+/** session.fork response value (child id plus an optional synchronously accepted title projection). */
 export const sessionForkValueSchema = z.object({
   sessionId: sessionIdSchema,
+  forkTitle: z.object({
+    title: z.string().min(1),
+    seq: z.number().int().nonnegative(),
+  }).optional(),
 }) satisfies z.ZodType<Wire<ResponseValue<'session.fork'>>>
 
 /** session.history request payload (beforeSeq/maxMessages page backwards from the window tail). */
