@@ -1,0 +1,20 @@
+# Keyless replay keeps the real MCP HTTP exchange and replaces only the model.
+- id: base
+  name: '@deepseek-ai/cordis-plugin-include'
+  config:
+    path: ../cordis.yml
+    patches:
+      - id: llm-deepseek
+        name: '@deepseek-ai/dsh-llm-deepseek'
+        disabled: true
+      - insert:
+          - id: mcp-empty-schema
+            name: '@deepseek-ai/dsh-mcp-client'
+            config:
+              transport: streamable-http
+              serverName: empty_schema
+              url: !!js process.env.DSH_TEST_MCP_EMPTY_SCHEMA_URL
+              headers: {}
+              failOnStartupError: true
+          - id: llm-replay
+            name: '@deepseek-ai/dsh-llm-replay'

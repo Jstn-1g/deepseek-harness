@@ -6,7 +6,11 @@ import type { IncomingMessage, ServerResponse } from 'node:http'
 import { copyFile, mkdir, utimes, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { homedir } from 'node:os'
-import { expect, it } from 'vitest'
+import { afterAll, beforeAll, expect, it } from 'vitest'
+import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
+import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js'
+import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js'
+import type { Transport } from '@modelcontextprotocol/sdk/shared/transport.js'
 import {
   defineAcpSnapshotSuite,
   runScenario,
@@ -85,8 +89,58 @@ const PRODUCT_SUBAGENT_RESULT_DIAGNOSTIC_CONFIG = fileURLToPath(
   new URL('../subagent-result-diagnostic.cordis.yml', import.meta.url),
 )
 const FS_DIFF_BOUND_CONFIG = fileURLToPath(new URL('./fs-diff-bound.cordis.yml', import.meta.url))
+const MCP_EMPTY_SCHEMA_CONFIG = fileURLToPath(new URL('./mcp-empty-schema.cordis.yml', import.meta.url))
 const SNAPSHOTS_DIR = join(dirname(fileURLToPath(import.meta.url)), 'snapshots')
 const PACKED_CHUNKS_SOURCE = 'hook-cc-pretool-deny'
+
+const mcpEmptySchemaEnv: NodeJS.ProcessEnv = {}
+let mcpEmptySchemaServer: ReturnType<typeof createServer> | undefined
+
+async function prepareMcpEmptySchemaServer(): Promise<void> {
+  if (mcpEmptySchemaServer !== undefined) return
+  const server = createServer((request, response) => {
+    void (async () => {
+      const mcp = new McpServer(
+        { name: 'empty-input-schema-snapshot', version: '1.0.0' },
+        { capabilities: { tools: {} } },
+      )
+      mcp.server.setRequestHandler(ListToolsRequestSchema, () => ({
+        tools: [{
+          name: 'no_args',
+          description: 'Returns a fixed response without arguments.',
+          inputSchema: {
+            type: 'object',
+            title: 'No arguments',
+            additionalProperties: false,
+          },
+        }],
+      }))
+      mcp.server.setRequestHandler(CallToolRequestSchema, () => ({
+        content: [{ type: 'text', text: 'no arguments accepted' }],
+      }))
+      const transport = new StreamableHTTPServerTransport({})
+      response.once('close', () => { void mcp.close().catch(() => {}) })
+      await mcp.connect(transport as Transport)
+      await transport.handleRequest(request, response)
+    })().catch((error: unknown) => {
+      if (!response.headersSent) response.writeHead(500, { 'content-type': 'text/plain' })
+      response.end(String(error))
+    })
+  })
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+  const address = server.address()
+  if (address === null || typeof address === 'string') throw new Error('MCP empty-schema snapshot server has no port')
+  mcpEmptySchemaEnv.DSH_TEST_MCP_EMPTY_SCHEMA_URL = `http://127.0.0.1:${address.port}/mcp`
+  mcpEmptySchemaServer = server
+}
+
+beforeAll(prepareMcpEmptySchemaServer)
+
+afterAll(async () => {
+  const server = mcpEmptySchemaServer
+  if (server === undefined) return
+  await new Promise<void>(resolve => server.close(() => { resolve() }))
+})
 
 async function prepareEditingCordisSkillWorkspace(cwd: string): Promise<void> {
   const target = join(cwd, '.dsh', 'skills', 'editing-cordis-compositions', 'SKILL.md')
@@ -165,6 +219,19 @@ const SCENARIOS: Scenario[] = [
   // text-turn is the default header pin and owns the prompt and tool-schema
   // sidecars reused by alternate classes with identical component sequences.
   { name: 'text-turn', hasModelTurn: true, recorded: true, pinsHeader: true },
+  // ACP can accept the first turn while an async sibling is still discovering
+  // MCP tools. The second turn deterministically pins the changed request
+  // header emitted after the real HTTP exchange triggers `tools/change`.
+  {
+    name: 'mcp-empty-schema',
+    hasModelTurn: true,
+    recorded: false,
+    pinsHeader: true,
+    headerClass: 'mcp-empty-schema',
+    expectedHeaderChanges: 1,
+    configPath: MCP_EMPTY_SCHEMA_CONFIG,
+    env: mcpEmptySchemaEnv,
+  },
   // Product-subagent scenarios are authored schema-isolation fixtures: they
   // reuse the stable text-turn transcript so only Loader-composed headers and
   // tool sidecars vary. Model output and usage are not evidence here, so record

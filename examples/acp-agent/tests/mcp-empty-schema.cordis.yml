@@ -1,0 +1,15 @@
+# Assemble the shipped MCP bridge with a deterministic local HTTP server.
+- id: base
+  name: '@deepseek-ai/cordis-plugin-include'
+  config:
+    path: ../cordis.yml
+    patches:
+      - insert:
+          - id: mcp-empty-schema
+            name: '@deepseek-ai/dsh-mcp-client'
+            config:
+              transport: streamable-http
+              serverName: empty_schema
+              url: !!js process.env.DSH_TEST_MCP_EMPTY_SCHEMA_URL
+              headers: {}
+              failOnStartupError: true

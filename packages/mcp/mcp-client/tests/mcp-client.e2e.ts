@@ -31,6 +31,7 @@ import type { Config } from '@deepseek-ai/dsh-mcp-client'
 const testToolSignal = new AbortController().signal
 
 const fixtureServerPath = fileURLToPath(new URL('./fixture-server.ts', import.meta.url))
+const emptyInputSchemaServerPath = fileURLToPath(new URL('./empty-input-schema-server.ts', import.meta.url))
 
 // Resolve package-local .bin for pnpm-hoisted MCP server binaries.
 const packageDir = fileURLToPath(new URL('..', import.meta.url))
@@ -212,6 +213,43 @@ describe('fixture server — duplicate serverName', () => {
 
     await ctx.fiber.dispose()
     await sleep(200)
+  }, 30_000)
+})
+
+describe('fixture server — empty input schema compatibility', () => {
+  it('adds only empty properties across the real MCP wire and still executes the tool', async () => {
+    const ctx = await mountRegistry()
+    try {
+      await apply(ctx, {
+        transport: 'stdio',
+        serverName: 'empty_schema',
+        command: process.execPath,
+        args: [emptyInputSchemaServerPath],
+        env: {},
+        cwd: packageDir,
+        toolCallTimeoutMs: 15_000,
+        failOnStartupError: true,
+      })
+
+      expect(ctx.tools.get('mcp__empty_schema__no_args')?.parameters).toEqual({
+        type: 'object',
+        title: 'No arguments',
+        additionalProperties: false,
+        properties: {},
+      })
+
+      const result = await ctx.tools.execute({
+        signal: testToolSignal,
+        callId: nextCallId(),
+        name: 'mcp__empty_schema__no_args',
+        arguments: {},
+      })
+      expect(result.isError).toBe(false)
+      expect(result.content[0]).toEqual({ type: 'text', text: 'no arguments accepted' })
+    } finally {
+      await ctx.fiber.dispose()
+      await sleep(200)
+    }
   }, 30_000)
 })
 

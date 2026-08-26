@@ -203,6 +203,39 @@ describe('syncTools', () => {
     expect(ctx.tools.get('add')).toBeUndefined()
   })
 
+  it('adds empty root properties without mutating the MCP input schema', async () => {
+    const inputSchema = {
+      type: 'object',
+      title: 'No arguments',
+      additionalProperties: false,
+      $defs: { nested: { type: 'object' } },
+    }
+    const original = structuredClone(inputSchema)
+    const client = createMockClient([{ name: 'no_args', inputSchema }])
+
+    await syncTools(client as never, ctx, defaultOpts, new Map())
+
+    const definition = ctx.tools.get('mcp__srv__no_args')
+    expect(definition?.parameters).toEqual({ ...original, properties: {} })
+    expect(definition?.parameters).not.toBe(inputSchema)
+    expect(inputSchema).toEqual(original)
+  })
+
+  it('preserves an existing non-empty root properties map', async () => {
+    const inputSchema = {
+      type: 'object',
+      properties: { value: { type: 'string' } },
+      required: ['value'],
+    }
+    const original = structuredClone(inputSchema)
+    const client = createMockClient([{ name: 'with_args', inputSchema }])
+
+    await syncTools(client as never, ctx, defaultOpts, new Map())
+
+    expect(ctx.tools.get('mcp__srv__with_args')?.parameters).toEqual(original)
+    expect(inputSchema).toEqual(original)
+  })
+
   it('lets two servers publish the same raw name side by side', async () => {
     const clientA = createMockClient([{ name: 'search', inputSchema: { type: 'object' } }])
     const clientB = createMockClient([{ name: 'search', inputSchema: { type: 'object' } }])

@@ -228,6 +228,12 @@ function supportedOutputSchema(candidate: unknown): JsonSchemaNode | undefined {
   }
 }
 
+/** Add the empty root property map required by strict model backends. */
+function modelFacingParameters(parameters: Record<string, unknown>): Record<string, unknown> {
+  if (Object.hasOwn(parameters, 'properties')) return parameters
+  return { ...parameters, properties: {} }
+}
+
 /**
  * Build one generation-local tool definition and its execution-local rich projections.
  * @param client - connected MCP client used for calls.
@@ -256,7 +262,7 @@ function createDefinition(
   return {
     name: publicName,
     description,
-    parameters,
+    parameters: modelFacingParameters(parameters),
     output: createOutput(rawName, structuredSchema),
     execute: createExecutor(client, ctx, rawName, taskRequired, opts, projections),
     finalizeContent(exec: Readonly<ToolExecution>, result: Readonly<ToolExecutionResult>) {
