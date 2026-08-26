@@ -11,6 +11,7 @@ import type { Agent, AgentHandle } from '@deepseek-ai/dsh-agent'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import { carrierKeyOf, type Scoped } from '@deepseek-ai/dsh-scope'
 import { SessionId } from '@deepseek-ai/dsh-session'
+import { SessionNotFoundError } from '@deepseek-ai/dsh-session-persistence'
 import type SubagentRuntime from '@deepseek-ai/dsh-subagent'
 import type { SubagentRunEndInfo } from '@deepseek-ai/dsh-subagent'
 import * as LlmDeepSeek from '@deepseek-ai/dsh-llm-deepseek'
@@ -57,7 +58,8 @@ export class HarnessSdkJsonRpcServer {
   private maxTokens: number | undefined
   private llmFiber: { dispose(): Promise<void> } | undefined
   private readonly sessions = new Map<string, SessionRecord>()
-  private readonly sessionCreations = new Map<string, Promise<SessionRecord>>()
+  private readonly sessionOpenings = new Map<string, Promise<SessionRecord>>()
+  private readonly sessionOpeningAbort = new AbortController()
   private readonly disposers: (() => void)[] = []
   private shutdownTask: Promise<Record<string, never>> | undefined
   private shuttingDown = false
@@ -130,7 +132,7 @@ export class HarnessSdkJsonRpcServer {
    * @returns the durable message identity.
    */
   async prompt(params: SessionPromptParams): Promise<SessionPromptResult> {
-    const rec = await this.getOrCreateSession(params.sessionId)
+    const rec = await this.getOrOpenSession(params.sessionId)
     // An agent-loop-only reload disposes the loop's agents while this record
     // survives; a retained agent accepts followup() silently, so validate the
     // record against the live registry before delivery (as the ACP bridge does).
@@ -154,9 +156,10 @@ export class HarnessSdkJsonRpcServer {
 
   private async performShutdown(): Promise<Record<string, never>> {
     this.shuttingDown = true
-    const pendingCreations = [...this.sessionCreations.values()]
-    await Promise.allSettled(pendingCreations)
-    this.sessionCreations.clear()
+    this.sessionOpeningAbort.abort(new Error('SDK server is shutting down'))
+    const pendingOpenings = [...this.sessionOpenings.values()]
+    await Promise.allSettled(pendingOpenings)
+    this.sessionOpenings.clear()
     const records = [...this.sessions.values()]
     this.sessions.clear()
     const failures: unknown[] = []
@@ -200,35 +203,61 @@ export class HarnessSdkJsonRpcServer {
     }
   }
 
-  private async getOrCreateSession(sessionId: string): Promise<SessionRecord> {
+  private async getOrOpenSession(sessionId: string): Promise<SessionRecord> {
     if (this.shuttingDown) throw new Error('SDK server is shutting down')
     const existing = this.sessions.get(sessionId)
     if (existing) return existing
-    const pending = this.sessionCreations.get(sessionId)
+    const pending = this.sessionOpenings.get(sessionId)
     if (pending) return pending
-    const creation = this.createSession(sessionId)
-    this.sessionCreations.set(sessionId, creation)
-    void creation.then(
-      () => { this.sessionCreations.delete(sessionId) },
-      () => { this.sessionCreations.delete(sessionId) },
+    const opening = this.openSession(sessionId)
+    this.sessionOpenings.set(sessionId, opening)
+    void opening.then(
+      () => { this.sessionOpenings.delete(sessionId) },
+      () => { this.sessionOpenings.delete(sessionId) },
     )
-    return creation
+    return opening
   }
 
-  private async createSession(sessionId: string): Promise<SessionRecord> {
+  private async openSession(sessionId: string): Promise<SessionRecord> {
     // No preset composition: this server's compositions keep the model-facing
     // rows in the host plane, so this agent reads them from the global layer. A
     // deployment that configures a roster has to join one here first
     // (@deepseek-ai/dsh-agent-presets README, "Composing a child agent").
-    const handle = await this.ctx.agents.create({
-      sessionId: SessionId(sessionId),
-      meta: { cwd: this.cwd },
-      agentOptions: {
-        provider: this.provider,
-        model: this.model,
-        ...this.maxTokens === undefined ? {} : { maxTokens: this.maxTokens },
-      },
-    })
+    const id = SessionId(sessionId)
+    const agentOptions = {
+      provider: this.provider,
+      model: this.model,
+      ...this.maxTokens === undefined ? {} : { maxTokens: this.maxTokens },
+    }
+    const persistence = this.ctx.get('sessionPersistence')
+    let handle: AgentHandle
+    if (persistence === undefined) {
+      handle = await this.ctx.agents.create({
+        sessionId: id,
+        meta: { cwd: this.cwd },
+        agentOptions,
+        signal: this.sessionOpeningAbort.signal,
+      })
+    } else {
+      try {
+        handle = await this.ctx.agents.resume({
+          resumeSessionId: id,
+          agentOptions,
+          signal: this.sessionOpeningAbort.signal,
+        })
+      } catch (error: unknown) {
+        // The resume load serializes this identity. Only its typed, exact-id
+        // absence becomes creation; corruption and backend failures stay loud.
+        if (!(error instanceof SessionNotFoundError) || error.id !== id) throw error
+        this.sessionOpeningAbort.signal.throwIfAborted()
+        handle = await this.ctx.agents.create({
+          sessionId: id,
+          meta: { cwd: this.cwd },
+          agentOptions,
+          signal: this.sessionOpeningAbort.signal,
+        })
+      }
+    }
     const rec: SessionRecord = { handle }
     this.sessions.set(sessionId, rec)
     return rec

@@ -1,0 +1,14 @@
+[
+  {
+    "role": "user",
+    "text": "Remember this persisted Python SDK turn."
+  },
+  {
+    "role": "assistant",
+    "text": "Python SDK first runtime response."
+  },
+  {
+    "role": "user",
+    "text": "Use the history from the prior Python SDK runtime."
+  }
+]

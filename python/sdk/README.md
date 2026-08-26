@@ -22,7 +22,7 @@ with DeepSeekHarness() as harness:
     result = harness.run("Say hi.")
 ```
 
-`DeepSeekHarness` keeps its lazily started runtime subprocess for reuse across calls. Use it as a context manager, as above, or call `close()` explicitly when finished.
+`DeepSeekHarness` keeps its lazily started runtime subprocess for reuse across calls. Use it as a context manager, as above, or call `close()` explicitly when finished. Closing requests protocol shutdown, closes the runtime's stdin, and gives the process an EOF grace period to finish persistence before escalating to terminate and kill. `shutdown_timeout_seconds`, `dispose_eof_grace_seconds`, and `dispose_grace_seconds` bound those phases; set a value to `None` to wait without a deadline.
 
 By default, the SDK launches the bundled single-file `dsh-jsonrpc-agent` executable from the `deepseek-harness-runtime-bin` package and injects that package's default configuration (the stdio JSON-RPC server, agent core, preloaded DeepSeek adapter, JSONL session persistence with an explicitly composed semantic checkpoint policy, local bash) via `DSH_CORDIS_CONFIG`. To run a plugin composition of your own, keep the `@deepseek-ai/dsh-sdk-jsonrpc-server` entry in the config and pass the Cordis config path.
 

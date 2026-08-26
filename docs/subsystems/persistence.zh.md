@@ -304,6 +304,8 @@ abstract append(id: SessionId, events: readonly SessionEvent[]): Promise<void>
  * @param id - persisted session to prepare.
  * @param signal - optional cancellation for preparation work.
  * @returns one owned unpublished Session preparation.
+ * @throws {@link SessionNotFoundError} when a cold exact-id lookup confirms
+ *   no materialized durable session; corruption and backend failures stay distinct.
  */
 async prepare(id: SessionId, signal?: AbortSignal): Promise<SessionPreparation>
 
@@ -319,6 +321,8 @@ async prepare(id: SessionId, signal?: AbortSignal): Promise<SessionPreparation>
  * Revision-based implementations may wait for one stable read/check round trip.
  * @param id - the persisted session to reload.
  * @returns the header and a log ending on a balanced `turn/end`.
+ * @throws {@link SessionNotFoundError} when a cold exact-id lookup confirms
+ *   no materialized durable session.
  */
 abstract load(id: SessionId): Promise<SessionInspection>
 
@@ -336,6 +340,8 @@ abstract load(id: SessionId): Promise<SessionInspection>
  * @param id - the persisted session to inspect.
  * @param signal - optional cancellation for queued and backend read work.
  * @returns the validated header and current logical event log.
+ * @throws {@link SessionNotFoundError} when a cold exact-id lookup confirms
+ *   no materialized durable session.
  */
 abstract inspect(id: SessionId, signal?: AbortSignal): Promise<SessionInspection>
 
@@ -356,6 +362,7 @@ abstract inspect(id: SessionId, signal?: AbortSignal): Promise<SessionInspection
  * @param fromSeq - first event seq to include; a non-negative safe integer.
  * @param signal - optional cancellation for queued and backend read work.
  * @returns the header and the stored events with `seq >= fromSeq`.
+ * @throws {@link SessionNotFoundError} when the exact durable identity is absent.
  */
 abstract readFrom(id: SessionId, fromSeq: number, signal?: AbortSignal): Promise<{ meta: SessionHeader; events: SessionEvent[] }>
 

@@ -31,6 +31,8 @@ class DeepSeekHarnessConfig:
     launch_args_override: tuple[str, ...] | None = None
     request_timeout_seconds: float | None = None
     shutdown_timeout_seconds: float | None = 1.0
+    dispose_eof_grace_seconds: float | None = 6.0
+    dispose_grace_seconds: float | None = 3.0
     base_url: str | None = None
     api_key: str | None = None
 
@@ -79,6 +81,8 @@ class DeepSeekHarness:
                 env=env,
                 request_timeout_seconds=self.config.request_timeout_seconds,
                 shutdown_timeout_seconds=self.config.shutdown_timeout_seconds,
+                dispose_eof_grace_seconds=self.config.dispose_eof_grace_seconds,
+                dispose_grace_seconds=self.config.dispose_grace_seconds,
             )
         )
         self._initialized = False

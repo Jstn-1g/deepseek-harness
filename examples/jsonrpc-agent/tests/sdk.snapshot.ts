@@ -1,7 +1,7 @@
 /**
  * Keyless snapshot coverage for the TypeScript SDK path: each scenario spawns
  * the REAL `dsh-jsonrpc-agent` runtime (per `DSH_EXAMPLE_MODE`) through the
- * REAL `@deepseek-ai/dsh-sdk-client`, drives one turn over stdio JSON-RPC,
+ * REAL `@deepseek-ai/dsh-sdk-client`, drives turns over stdio JSON-RPC,
  * and pins the SDK `RunResult`, the complete notification stream, and the
  * persisted session logs. Replay serves recorded model
  * responses via `llm-replay` (`cordis.snapshot.yml`); `DSH_SNAPSHOT=record`
@@ -30,6 +30,7 @@ import {
 } from '@deepseek-ai/dsh-acp-snapshot'
 import { resolveExampleLaunch } from '@deepseek-ai/dsh-loader-smoke'
 import { DeepSeekHarness, type HarnessNotification, type RunResult } from '@deepseek-ai/dsh-sdk-client'
+import { loadReplayScript } from '@deepseek-ai/dsh-llm-replay'
 
 const testsDir = dirOf(import.meta.url)
 const snapshotsDir = join(testsDir, 'snapshots')
@@ -63,6 +64,8 @@ interface SdkScenario {
   name: string
   /** The user prompt for the single SDK turn. */
   prompt: string
+  /** Optional second prompt sent through a fresh runtime over the same persistence root. */
+  resumePrompt?: string
   /** Fixed SDK session id, so fixtures and replay binding stay stable. */
   sessionId: string
   /** How many child sessions the turn persists (subagent scenarios). */
@@ -88,6 +91,13 @@ const SCENARIOS: SdkScenario[] = [
     name: 'text-turn',
     prompt: 'Reply with exactly: SDK snapshot OK',
     sessionId: 'sdk-snapshot-text',
+    children: 0,
+  },
+  {
+    name: 'runtime-resume',
+    prompt: 'Reply with exactly: SDK snapshot OK',
+    resumePrompt: 'Reply again with exactly: SDK snapshot OK',
+    sessionId: 'sdk-snapshot-resume',
     children: 0,
   },
   {
@@ -212,9 +222,10 @@ function contextOfContents(contents: readonly string[]): NormalizeContext {
 async function hydrateReplayFixtures(scenario: SdkScenario, cwd: string): Promise<string[]> {
   const root = join(cwd, '.replay-fixtures')
   await mkdir(root, { recursive: true })
+  const escapedCwd = JSON.stringify(cwd).slice(1, -1)
   return Promise.all(fixtureFiles(scenario).map(async (source) => {
     const destination = join(root, basename(source))
-    await writeFile(destination, (await readFile(source, 'utf8')).replaceAll('{{cwd}}', cwd))
+    await writeFile(destination, (await readFile(source, 'utf8')).replaceAll('{{cwd}}', escapedCwd))
     return destination
   }))
 }
@@ -260,7 +271,7 @@ function normalizeResult(result: RunResult, ctx: NormalizeContext): string {
   })}\n`, ctx)
 }
 
-/** One SDK turn against a fresh runtime subprocess in an isolated cwd. */
+/** Drive one scenario against runtime subprocesses in an isolated cwd. */
 async function runScenario(scenario: SdkScenario): Promise<{
   result: RunResult
   notifications: HarnessNotification[]
@@ -277,6 +288,15 @@ async function runScenario(scenario: SdkScenario): Promise<{
     tsconfigPath: repoTsconfig,
   })
   const [parentFixture, ...childFixtures] = replayFixtures
+  let resumeOverride: string | undefined
+  if (!recording && scenario.resumePrompt !== undefined) {
+    if (parentFixture === undefined) throw new Error(`${scenario.name} has no primary replay fixture`)
+    const script = loadReplayScript({ file: parentFixture })
+    const entry = script[Math.min(1, script.length - 1)]
+    if (entry === undefined) throw new Error(`${scenario.name} primary replay fixture has no model call`)
+    resumeOverride = join(cwd, '.replay-fixtures', 'resume.override.json')
+    await writeFile(resumeOverride, `${JSON.stringify([entry])}\n`)
+  }
   const env: Record<string, string> = {
     ...Object.fromEntries(Object.entries(process.env).filter(([, value]) => value !== undefined)) as Record<string, string>,
     ...Object.fromEntries(Object.entries(launch.env).filter(([, value]) => value !== undefined)) as Record<string, string>,
@@ -286,6 +306,7 @@ async function runScenario(scenario: SdkScenario): Promise<{
     DSH_SESSION_ROOT: sessionsRoot,
     DSH_CWD: cwd,
     DSH_SNAPSHOT: mode,
+    DSH_SNAPSHOT_OVERRIDE: '',
     NODE_OPTIONS: [process.env.NODE_OPTIONS, '--disable-warning=ExperimentalWarning'].filter(Boolean).join(' '),
     ...parentFixture === undefined ? {} : {
       DSH_SNAPSHOT_FILE: parentFixture,
@@ -294,24 +315,36 @@ async function runScenario(scenario: SdkScenario): Promise<{
     ...scenario.environment,
   }
 
-  const harness = new DeepSeekHarness({
+  const createHarness = (launchEnv: Record<string, string>): DeepSeekHarness => new DeepSeekHarness({
     launch: {
       command: launch.command,
       args: launch.args,
       cwd,
-      env,
+      env: launchEnv,
       requestTimeoutMs: 110_000,
     },
     cwd,
     provider: 'deepseek-official',
     model: 'deepseek-v4-flash',
   })
+  let harness = createHarness(env)
   try {
     const notifications: HarnessNotification[] = []
-    const result = await harness.run(scenario.prompt.replaceAll('{{cwd}}', cwd), {
+    let result = await harness.run(scenario.prompt.replaceAll('{{cwd}}', cwd), {
       sessionId: scenario.sessionId,
       onNotification: (notification) => { notifications.push(notification) },
     })
+    if (scenario.resumePrompt !== undefined) {
+      await harness.close()
+      harness = createHarness({
+        ...env,
+        ...resumeOverride === undefined ? {} : { DSH_SNAPSHOT_OVERRIDE: resumeOverride },
+      })
+      result = await harness.run(scenario.resumePrompt.replaceAll('{{cwd}}', cwd), {
+        sessionId: scenario.sessionId,
+        onNotification: (notification) => { notifications.push(notification) },
+      })
+    }
     await harness.close()
     const logs = await persistedLogs(sessionsRoot)
     const observedFiles = Object.fromEntries(await Promise.all(
@@ -403,6 +436,10 @@ describe('TypeScript SDK snapshots over the jsonrpc runtime', () => {
         expect(scrubRequestHeaders(expected), `${scenario.name} session fixture ${index} carries request-header bulk`)
           .toBe(expected)
       }
+      const expectedParentHeader = JSON.parse(
+        expectedContents[0]!.slice(0, expectedContents[0]!.indexOf('\n')),
+      ) as Record<string, unknown>
+      expect(expectedParentHeader.id, `${scenario.name} parent fixture identity`).toBe(scenario.sessionId)
 
       // Persisted transcripts match the committed fixtures.
       const expectedContext = contextOfContents(expectedContents)

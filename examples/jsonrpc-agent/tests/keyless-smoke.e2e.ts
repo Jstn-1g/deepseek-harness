@@ -7,11 +7,37 @@ import { promisify } from 'node:util'
 import { zstdDecompress } from 'node:zlib'
 import { execa } from 'execa'
 import { describe, expect, it } from 'vitest'
+import { DeepSeekHarness } from '@deepseek-ai/dsh-sdk-client'
 
 const binScript = fileURLToPath(new URL('../../../packages/examples/jsonrpc-demo/src/bin.ts', import.meta.url))
 const configPath = fileURLToPath(new URL('../cordis.yml', import.meta.url))
 const repoRoot = fileURLToPath(new URL('../../..', import.meta.url))
 const decompress = promisify(zstdDecompress)
+
+async function startModelServer(): Promise<{
+  server: ReturnType<typeof createServer>
+  url: string
+  requests: Record<string, unknown>[]
+}> {
+  const requests: Record<string, unknown>[] = []
+  const server = createServer((request, response) => {
+    let body = ''
+    request.setEncoding('utf8')
+    request.on('data', (chunk: string) => { body += chunk })
+    request.on('end', () => {
+      requests.push(JSON.parse(body) as Record<string, unknown>)
+      response.writeHead(200, { 'content-type': 'text/event-stream' })
+      response.write('data: {"choices":[{"delta":{"role":"assistant","content":null}}]}\n\n')
+      response.write('data: {"choices":[{"delta":{"content":"done"}}]}\n\n')
+      response.write('data: {"choices":[{"delta":{},"finish_reason":"length"}],"usage":{"prompt_tokens":3,"completion_tokens":1}}\n\n')
+      response.end('data: [DONE]\n\n')
+    })
+  })
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
+  const address = server.address()
+  if (address === null || typeof address === 'string') throw new Error('model server did not bind a TCP port')
+  return { server, url: `http://127.0.0.1:${address.port}`, requests }
+}
 
 function waitForLine(
   lines: string[],
@@ -52,23 +78,7 @@ describe('jsonrpc-agent keyless smoke', () => {
     { label: 'reports max-token turns with mapping disabled through env', envValue: 'false' },
   ])('$label', async ({ envValue }) => {
     const root = await mkdtemp(join(tmpdir(), 'dsh-jsonrpc-agent-smoke-'))
-    const modelRequests: Record<string, unknown>[] = []
-    const modelServer = createServer((request, response) => {
-      let body = ''
-      request.setEncoding('utf8')
-      request.on('data', (chunk: string) => { body += chunk })
-      request.on('end', () => {
-        modelRequests.push(JSON.parse(body) as Record<string, unknown>)
-        response.writeHead(200, { 'content-type': 'text/event-stream' })
-        response.write('data: {"choices":[{"delta":{"role":"assistant","content":null}}]}\n\n')
-        response.write('data: {"choices":[{"delta":{"content":"done"}}]}\n\n')
-        response.write('data: {"choices":[{"delta":{},"finish_reason":"length"}],"usage":{"prompt_tokens":3,"completion_tokens":1}}\n\n')
-        response.end('data: [DONE]\n\n')
-      })
-    })
-    await new Promise<void>(resolve => modelServer.listen(0, '127.0.0.1', resolve))
-    const address = modelServer.address()
-    if (address === null || typeof address === 'string') throw new Error('model server did not bind a TCP port')
+    const { server: modelServer, url: modelUrl, requests: modelRequests } = await startModelServer()
     // The line-predicate protocol driving below is the genuinely custom part;
     // execa owns spawn, the deadline, and exit settlement around it.
     const child = execa(process.execPath, [
@@ -80,7 +90,7 @@ describe('jsonrpc-agent keyless smoke', () => {
       cwd: repoRoot,
       env: {
         DEEPSEEK_API_KEY: 'keyless-smoke-no-call',
-        DEEPSEEK_BASE_URL: `http://127.0.0.1:${address.port}`,
+        DEEPSEEK_BASE_URL: modelUrl,
         DSH_CWD: root,
         DSH_SESSION_ROOT: join(root, '.sessions'),
         ...(envValue === undefined ? {} : { DSH_MAX_TOKENS_AS_SUCCESS: envValue }),
@@ -174,6 +184,53 @@ describe('jsonrpc-agent keyless smoke', () => {
       await rm(root, { recursive: true, force: true })
     }
   }, 40_000)
+
+  it('resumes one persisted session across fresh runtime processes', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'dsh-jsonrpc-agent-resume-'))
+    const { server: modelServer, url: modelUrl, requests: modelRequests } = await startModelServer()
+    const launch = {
+      command: process.execPath,
+      args: ['--import', 'tsx', binScript, configPath],
+      cwd: repoRoot,
+      env: {
+        ...process.env,
+        DEEPSEEK_API_KEY: 'keyless-smoke-no-call',
+        DEEPSEEK_BASE_URL: modelUrl,
+        DSH_CWD: root,
+        DSH_SESSION_ROOT: join(root, '.sessions'),
+      },
+      requestTimeoutMs: 35_000,
+    }
+    const options = {
+      launch,
+      cwd: root,
+      provider: 'deepseek-official',
+      model: 'deepseek-v4-pro',
+    }
+    const first = new DeepSeekHarness(options)
+    let second: DeepSeekHarness | undefined
+    try {
+      await first.run('remember this persisted turn', { sessionId: 'persistent-runtime' })
+      await first.close()
+
+      second = new DeepSeekHarness(options)
+      const result = await second.run('what did I ask before?', { sessionId: 'persistent-runtime' })
+      expect(result.finalResponse).toBe('done')
+      expect(modelRequests).toHaveLength(2)
+      const resumedMessages = modelRequests[1]?.messages
+      if (!Array.isArray(resumedMessages)) throw new Error('resumed request has no message array')
+      expect(resumedMessages.slice(-3)).toMatchObject([
+        { role: 'user', content: 'remember this persisted turn' },
+        { role: 'assistant', content: 'done' },
+        { role: 'user', content: 'what did I ask before?' },
+      ])
+    } finally {
+      await first.close()
+      await second?.close()
+      await new Promise<void>(resolve => modelServer.close(() => { resolve() }))
+      await rm(root, { recursive: true, force: true })
+    }
+  }, 60_000)
 
   it('rejects an invalid max-token success env value', async () => {
     const { exitCode, stdout, stderr } = await execa(process.execPath, [

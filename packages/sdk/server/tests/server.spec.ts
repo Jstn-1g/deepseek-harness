@@ -10,6 +10,7 @@ import AgentRegistry, { type Agent, type AgentHandle } from '@deepseek-ai/dsh-ag
 
 import SessionStore, { SessionId } from '@deepseek-ai/dsh-session'
 import * as agentCore from '@deepseek-ai/dsh-agent-spine-demo'
+import { SessionNotFoundError } from '@deepseek-ai/dsh-session-persistence'
 import JsonlSessionPersistence from '@deepseek-ai/dsh-session-persistence-jsonl'
 import * as LlmDeepSeek from '@deepseek-ai/dsh-llm-deepseek'
 import SubagentRuntime, { type SubagentResult, type SubagentRunEndInfo } from '@deepseek-ai/dsh-subagent'
@@ -167,6 +168,54 @@ describe('HarnessSdkJsonRpcServer', () => {
       await server.handleRequest('shutdown', undefined)
     } finally {
       await ctx.fiber.dispose()
+      await rm(storageDir, { recursive: true, force: true })
+    }
+  })
+
+  it('resumes a persisted SDK session after a runtime restart', { timeout: 15_000 }, async () => {
+    const storageDir = await mkdtemp(join(tmpdir(), 'dsh-jsonrpc-resume-'))
+    const llmServer = await mockCompletionServer()
+    vi.stubEnv('DEEPSEEK_API_KEY', 'test-key')
+    vi.stubEnv('DEEPSEEK_BASE_URL', llmServer.url)
+    let firstContext: Context | undefined
+    let secondContext: Context | undefined
+    try {
+      firstContext = await makeHarness(storageDir)
+      const firstServer = new HarnessSdkJsonRpcServer(firstContext, new FakeTransport())
+      await firstServer.initialize({
+        cwd: storageDir,
+        provider: 'deepseek-official',
+        model: 'dsagent-model',
+      })
+      await firstServer.prompt({
+        sessionId: 'persistent',
+        contentBlocks: [{ type: 'text', text: 'remember this turn' }],
+      })
+      await vi.waitFor(() => { expect(llmServer.requests).toHaveLength(1) })
+      await firstContext.agents.get(SessionId('persistent'))?.whenIdle()
+      await firstServer.shutdown()
+      await firstContext.fiber.dispose()
+      firstContext = undefined
+
+      secondContext = await makeHarness(storageDir)
+      const secondServer = new HarnessSdkJsonRpcServer(secondContext, new FakeTransport())
+      await secondServer.initialize({
+        cwd: storageDir,
+        provider: 'deepseek-official',
+        model: 'dsagent-model',
+      })
+      await secondServer.prompt({
+        sessionId: 'persistent',
+        contentBlocks: [{ type: 'text', text: 'what did I ask before?' }],
+      })
+      await vi.waitFor(() => { expect(llmServer.requests).toHaveLength(2) })
+
+      const resumedRequest = llmServer.requests[1] as { messages: unknown[] }
+      expect(JSON.stringify(resumedRequest.messages)).toContain('remember this turn')
+      await secondServer.shutdown()
+    } finally {
+      await firstContext?.fiber.dispose()
+      await secondContext?.fiber.dispose()
       await rm(storageDir, { recursive: true, force: true })
     }
   })
@@ -868,7 +917,7 @@ describe('HarnessSdkJsonRpcServer', () => {
     }
   })
 
-  it('coalesces concurrent session creation and retries a failed creation', async () => {
+  it('coalesces concurrent session opening and retries a failed opening', async () => {
     let resolveShared: ((handle: AgentHandle) => void) | undefined
     const sharedCreation = new Promise<AgentHandle>((resolve) => { resolveShared = resolve })
     const sharedHandle = { agent: {} as Agent, dispose: vi.fn(() => Promise.resolve()) }
@@ -883,25 +932,122 @@ describe('HarnessSdkJsonRpcServer', () => {
       get: () => undefined,
     } as unknown as Context
     const server = new HarnessSdkJsonRpcServer(ctx, new FakeTransport()) as unknown as {
-      getOrCreateSession(sessionId: string): Promise<{ handle: AgentHandle }>
+      getOrOpenSession(sessionId: string): Promise<{ handle: AgentHandle }>
       shutdown(): Promise<Record<string, never>>
     }
 
-    const first = server.getOrCreateSession('shared')
-    const second = server.getOrCreateSession('shared')
+    const first = server.getOrOpenSession('shared')
+    const second = server.getOrOpenSession('shared')
     expect(create).toHaveBeenCalledTimes(1)
     resolveShared?.(sharedHandle)
     const [firstRecord, secondRecord] = await Promise.all([first, second])
     expect(firstRecord).toBe(secondRecord)
 
-    await expect(server.getOrCreateSession('retry')).rejects.toThrow('creation failed')
-    await expect(server.getOrCreateSession('retry')).resolves.toMatchObject({ handle: retryHandle })
+    await expect(server.getOrOpenSession('retry')).rejects.toThrow('creation failed')
+    await expect(server.getOrOpenSession('retry')).resolves.toMatchObject({ handle: retryHandle })
     expect(create).toHaveBeenCalledTimes(3)
 
     await server.shutdown()
     expect(sharedHandle.dispose).toHaveBeenCalledOnce()
     expect(retryHandle.dispose).toHaveBeenCalledOnce()
-    await expect(server.getOrCreateSession('after-shutdown')).rejects.toThrow('SDK server is shutting down')
+    await expect(server.getOrOpenSession('after-shutdown')).rejects.toThrow('SDK server is shutting down')
+  })
+
+  it('preserves a persisted-session resume failure instead of replacing its log', async () => {
+    const resumeFailure = new Error('persisted session is corrupt')
+    const create = vi.fn<(options: unknown) => Promise<AgentHandle>>()
+    const resume = vi.fn<(options: unknown) => Promise<AgentHandle>>()
+      .mockRejectedValue(resumeFailure)
+    const ctx = {
+      on: vi.fn(() => () => undefined),
+      agents: { create, resume, get: () => undefined },
+      get: (name: string) => name === 'sessionPersistence' ? {} : undefined,
+    } as unknown as Context
+    const server = new HarnessSdkJsonRpcServer(ctx, new FakeTransport()) as unknown as {
+      getOrOpenSession(sessionId: string): Promise<{ handle: AgentHandle }>
+      shutdown(): Promise<Record<string, never>>
+    }
+
+    await expect(server.getOrOpenSession('persisted')).rejects.toBe(resumeFailure)
+    expect(resume).toHaveBeenCalledWith(expect.objectContaining({
+      resumeSessionId: SessionId('persisted'),
+    }))
+    expect(create).not.toHaveBeenCalled()
+    await server.shutdown()
+  })
+
+  it('creates only after resume proves the exact durable session is absent', async () => {
+    const handle = { agent: {} as Agent, dispose: vi.fn(() => Promise.resolve()) }
+    const resume = vi.fn<(options: unknown) => Promise<AgentHandle>>()
+      .mockRejectedValue(new SessionNotFoundError(SessionId('new-session')))
+    const create = vi.fn<(options: { sessionId: SessionId; signal?: AbortSignal }) => Promise<AgentHandle>>()
+      .mockResolvedValue(handle)
+    const ctx = {
+      on: vi.fn(() => () => undefined),
+      agents: { create, resume, get: () => undefined },
+      get: (name: string) => name === 'sessionPersistence' ? {} : undefined,
+    } as unknown as Context
+    const server = new HarnessSdkJsonRpcServer(ctx, new FakeTransport()) as unknown as {
+      getOrOpenSession(sessionId: string): Promise<{ handle: AgentHandle }>
+      shutdown(): Promise<Record<string, never>>
+    }
+
+    await expect(server.getOrOpenSession('new-session')).resolves.toEqual({ handle })
+    expect(create).toHaveBeenCalledTimes(1)
+    expect(create.mock.calls[0]?.[0].sessionId).toBe(SessionId('new-session'))
+    expect(create.mock.calls[0]?.[0].signal).toBeInstanceOf(AbortSignal)
+    await server.shutdown()
+  })
+
+  it('preserves a not-found result for a different session identity', async () => {
+    const mismatch = new SessionNotFoundError(SessionId('different-session'))
+    const resume = vi.fn<(options: unknown) => Promise<AgentHandle>>()
+      .mockRejectedValue(mismatch)
+    const create = vi.fn<(options: unknown) => Promise<AgentHandle>>()
+    const ctx = {
+      on: vi.fn(() => () => undefined),
+      agents: { create, resume, get: () => undefined },
+      get: (name: string) => name === 'sessionPersistence' ? {} : undefined,
+    } as unknown as Context
+    const server = new HarnessSdkJsonRpcServer(ctx, new FakeTransport()) as unknown as {
+      getOrOpenSession(sessionId: string): Promise<unknown>
+      shutdown(): Promise<Record<string, never>>
+    }
+
+    await expect(server.getOrOpenSession('requested-session')).rejects.toBe(mismatch)
+    expect(create).not.toHaveBeenCalled()
+    await server.shutdown()
+  })
+
+  it('aborts a pending resume before waiting for shutdown quiescence', async () => {
+    const resumeStarted = Promise.withResolvers<AbortSignal>()
+    const resume = vi.fn<(options: { signal?: AbortSignal }) => Promise<AgentHandle>>()
+      .mockImplementation(({ signal }) => new Promise((_, reject) => {
+        if (signal === undefined) throw new Error('resume signal is required')
+        resumeStarted.resolve(signal)
+        signal.addEventListener('abort', () => {
+          reject(signal.reason instanceof Error ? signal.reason : new Error('resume aborted without an Error reason'))
+        }, { once: true })
+      }))
+    const create = vi.fn<(options: unknown) => Promise<AgentHandle>>()
+    const ctx = {
+      on: vi.fn(() => () => undefined),
+      agents: { create, resume, get: () => undefined },
+      get: (name: string) => name === 'sessionPersistence' ? {} : undefined,
+    } as unknown as Context
+    const server = new HarnessSdkJsonRpcServer(ctx, new FakeTransport()) as unknown as {
+      sessions: Map<string, unknown>
+      getOrOpenSession(sessionId: string): Promise<unknown>
+      shutdown(): Promise<Record<string, never>>
+    }
+
+    const opening = server.getOrOpenSession('pending')
+    const signal = await resumeStarted.promise
+    await expect(server.shutdown()).resolves.toEqual({})
+    await expect(opening).rejects.toThrow('SDK server is shutting down')
+    expect(signal.aborted).toBe(true)
+    expect(create).not.toHaveBeenCalled()
+    expect(server.sessions.size).toBe(0)
   })
 
   it('resolves a relative cwd before creating the session', async () => {
@@ -910,16 +1056,18 @@ describe('HarnessSdkJsonRpcServer', () => {
     const ctx = {
       on: vi.fn(() => () => undefined),
       agents: { create, get: () => undefined },
-      get: () => ({ listProviders: () => [{ id: 'mock', name: 'Mock' }] }),
+      get: (name: string) => name === 'llm'
+        ? { listProviders: () => [{ id: 'mock', name: 'Mock' }] }
+        : undefined,
     } as unknown as Context
     const server = new HarnessSdkJsonRpcServer(ctx, new FakeTransport()) as unknown as {
       initialize(params: { cwd: string; provider: string; model: string; maxTokens?: number }): Promise<unknown>
-      getOrCreateSession(sessionId: string): Promise<unknown>
+      getOrOpenSession(sessionId: string): Promise<unknown>
       shutdown(): Promise<Record<string, never>>
     }
 
     await server.initialize({ cwd: '.', provider: 'mock', model: 'model', maxTokens: 123 })
-    await server.getOrCreateSession('relative')
+    await server.getOrOpenSession('relative')
 
     expect(create).toHaveBeenCalledWith(expect.objectContaining({
       meta: { cwd: process.cwd() },

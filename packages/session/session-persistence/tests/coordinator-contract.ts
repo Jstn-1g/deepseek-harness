@@ -15,6 +15,7 @@ import { Context, type Fiber } from '@deepseek-ai/cordis'
 import { scopeTarget } from '@deepseek-ai/dsh-scope'
 import SessionStore, { SESSION_FORMAT_VERSION, Session, SessionId } from '@deepseek-ai/dsh-session'
 import type { SessionEvent } from '@deepseek-ai/dsh-session'
+import { SessionNotFoundError } from '../src/index.ts'
 import { meta, oneTurnLog, appendLog } from './contract.ts'
 
 /**
@@ -1293,8 +1294,10 @@ export function runCoordinatorContract(name: string, makeFixture: () => Promise<
       const fix = await makeFixture()
       const { ctx, fiber } = await freshCtx(fix)
       try {
-        await expect(ctx.sessionPersistence.load(SessionId('nope'))).rejects.toThrow(/not found/)
-        await expect(ctx.sessionPersistence.inspect(SessionId('nope'))).rejects.toThrow(/not found/)
+        await expect(ctx.sessionPersistence.load(SessionId('nope'))).rejects
+          .toBeInstanceOf(SessionNotFoundError)
+        await expect(ctx.sessionPersistence.inspect(SessionId('nope'))).rejects
+          .toBeInstanceOf(SessionNotFoundError)
       } finally {
         await fiber.dispose()
         await fix.cleanup()

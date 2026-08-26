@@ -1,11 +1,11 @@
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
-import { mkdtemp, rm } from 'node:fs/promises'
+import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import LlmRuntime from '@deepseek-ai/dsh-llm'
-import SessionStore, { SessionId, SessionPreparation } from '@deepseek-ai/dsh-session'
+import SessionStore, { SESSION_FORMAT_VERSION, SessionId, SessionPreparation } from '@deepseek-ai/dsh-session'
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt'
 import ToolRuntime from '@deepseek-ai/dsh-tools'
 import AgentRegistry, { type Agent } from '@deepseek-ai/dsh-agent'
@@ -229,7 +229,7 @@ describe('config-driven session id', () => {
     ctx.on('agent-loop/config-start-failed', ({ sessionId, error }) => {
       failures.push({ sessionId, error })
     })
-    vi.spyOn(ctx.sessionPersistence, 'list').mockRejectedValue(failure)
+    vi.spyOn(ctx.sessionPersistence, 'prepare').mockRejectedValue(failure)
     const warn = vi.spyOn(ctx.logger, 'warn').mockImplementation(() => undefined)
 
     await ctx.plugin(AgentLoop, {
@@ -251,6 +251,34 @@ describe('config-driven session id', () => {
     await ctx.fiber.dispose()
   })
 
+  it('does not shadow an exact-id artifact whose header is unreadable', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'dsh-cfg-exact-corrupt-header-'))
+    dirs.push(root)
+    const ctx = await makeCoreContext()
+    await ctx.plugin(JsonlSessionPersistence, { root, compression: 'none' })
+    const id = SessionId('config-exact-corrupt-header')
+    const meta = { version: SESSION_FORMAT_VERSION, id, createdAt: 1, cwd: root }
+    await ctx.sessionPersistence.create(meta)
+    await ctx.sessionPersistence.append(id, [
+      { type: 'turn/start', seq: 0, time: 1, data: { turn: 1 } },
+    ])
+    const location = ctx.sessionPersistence.locate(meta)
+    if (location === undefined) throw new Error('JSONL persistence returned no artifact location')
+    await writeFile(location.path, 'not a session header\n')
+    expect((await ctx.sessionPersistence.list()).map(header => header.id)).not.toContain(id)
+
+    const failures: unknown[] = []
+    ctx.on('agent-loop/config-start-failed', ({ error }) => { failures.push(error) })
+    const loop = await ctx.plugin(AgentLoop, {
+      agents: [{ id: 'main', sessionId: id, model: 'mock' }],
+    })
+
+    await expect.poll(() => failures).toHaveLength(1)
+    expect(ctx.agents.get(id)).toBeUndefined()
+    await loop.dispose()
+    await ctx.fiber.dispose()
+  })
+
   it('contains startup and observer failures whose string coercion throws', async () => {
     const root = await mkdtemp(join(tmpdir(), 'dsh-cfg-exact-unrenderable-'))
     dirs.push(root)
@@ -267,7 +295,7 @@ describe('config-driven session id', () => {
     // oxlint-disable-next-line typescript/prefer-promise-reject-errors
     ctx.on('agent-loop/config-start-failed', () => Promise.reject(unrenderable) as never)
     ctx.on('agent-loop/config-start-failed', ({ error }) => { failures.push(error) })
-    vi.spyOn(ctx.sessionPersistence, 'list').mockRejectedValue(unrenderable)
+    vi.spyOn(ctx.sessionPersistence, 'prepare').mockRejectedValue(unrenderable)
     const warn = vi.spyOn(ctx.logger, 'warn').mockImplementation(() => undefined)
 
     await ctx.plugin(AgentLoop, {
@@ -468,7 +496,7 @@ describe('startup reporting after factory teardown', () => {
     const gate = Promise.withResolvers<never>()
     // The teardown path may drop the pending lookup without awaiting it.
     gate.promise.catch(() => undefined)
-    vi.spyOn(ctx.sessionPersistence, 'list').mockReturnValue(gate.promise)
+    vi.spyOn(ctx.sessionPersistence, 'prepare').mockReturnValue(gate.promise)
     const failures: unknown[] = []
     ctx.on('agent-loop/config-start-failed', ({ error }) => { failures.push(error) })
     const warn = vi.spyOn(ctx.logger, 'warn').mockImplementation(() => undefined)

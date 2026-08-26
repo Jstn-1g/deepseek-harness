@@ -71,3 +71,27 @@ def test_mcp_smoke_accepts_the_external_server_result() -> None:
         for chunk in chunks
         for choice in chunk.get("choices", [])
     )
+
+
+def test_restart_smoke_projects_persisted_history_for_the_second_request() -> None:
+    body = {
+        "messages": [
+            {"role": "user", "content": SMOKE["RESTART_FIRST_PROMPT"]},
+            {"role": "assistant", "content": SMOKE["RESTART_FIRST_TEXT"]},
+            {"role": "user", "content": SMOKE["RESTART_SECOND_PROMPT"]},
+            {"role": "user", "content": "Current runtime context"},
+        ],
+    }
+
+    chunks = SMOKE["completion_chunks"](body)
+
+    assert any(
+        choice.get("delta", {}).get("content") == SMOKE["RESTART_SECOND_TEXT"]
+        for chunk in chunks
+        for choice in chunk.get("choices", [])
+    )
+    assert SMOKE["restart_model_history"](body) == [
+        {"role": "user", "text": SMOKE["RESTART_FIRST_PROMPT"]},
+        {"role": "assistant", "text": SMOKE["RESTART_FIRST_TEXT"]},
+        {"role": "user", "text": SMOKE["RESTART_SECOND_PROMPT"]},
+    ]

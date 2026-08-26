@@ -733,6 +733,8 @@ time.sleep(60)
         HarnessConfig(
             launch_args_override=(sys.executable, str(script)),
             request_timeout_seconds=0.1,
+            dispose_eof_grace_seconds=0.1,
+            dispose_grace_seconds=0.1,
         )
     ) as client:
         start = time.monotonic()
@@ -769,6 +771,8 @@ for line in sys.stdin:
         HarnessConfig(
             launch_args_override=(sys.executable, str(script)),
             shutdown_timeout_seconds=0.1,
+            dispose_eof_grace_seconds=0.1,
+            dispose_grace_seconds=0.1,
         )
     )
     client.start()
@@ -780,6 +784,43 @@ for line in sys.stdin:
     assert time.monotonic() - start < 2
     assert proc.poll() is not None
     assert client._proc is None
+
+
+def test_client_close_allows_post_response_runtime_quiescence(tmp_path: Path) -> None:
+    script = tmp_path / "quiescing_runtime.py"
+    marker = tmp_path / "quiesced"
+    script.write_text(
+        """
+import json
+import os
+import sys
+import time
+
+for line in sys.stdin:
+    msg = json.loads(line)
+    if msg.get("method") == "initialize":
+        print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": {"serverInfo": {"name": "fake-dsh"}}}), flush=True)
+    elif msg.get("method") == "shutdown":
+        print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": {}}), flush=True)
+        time.sleep(0.15)
+        open(os.environ["QUIESCED"], "w").close()
+        break
+""".strip()
+    )
+
+    client = HarnessClient(
+        HarnessConfig(
+            launch_args_override=(sys.executable, str(script)),
+            env={"QUIESCED": str(marker)},
+            dispose_eof_grace_seconds=1,
+            dispose_grace_seconds=0.1,
+        )
+    )
+    client.start()
+    client.initialize(provider="deepseek-official", cwd="/workspace", model="dsagent")
+    client.close()
+
+    assert marker.is_file()
 
 
 def test_initialize_failure_reaps_started_runtime(tmp_path: Path) -> None:

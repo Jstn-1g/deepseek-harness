@@ -25,7 +25,7 @@ import { SessionId, SessionPreparation } from '@deepseek-ai/dsh-session'
 import type { Session, SessionHeader } from '@deepseek-ai/dsh-session'
 import type {} from '@deepseek-ai/dsh-system-prompt'
 import type {} from '@deepseek-ai/dsh-tools'
-import type { SessionPersistence } from '@deepseek-ai/dsh-session-persistence'
+import { SessionNotFoundError, type SessionPersistence } from '@deepseek-ai/dsh-session-persistence'
 import { ReactLoopAgent } from './agent.ts'
 import { DEFAULT_MAX_PARALLEL_TOOL_CALLS } from './constants.ts'
 
@@ -419,10 +419,9 @@ export class AgentLoop extends Service implements AgentFactory {
     } catch (error: unknown) {
       if (!this.ownership.isActive()) return
       // A load is the per-id serialization barrier for eager write-behind and
-      // lifecycle retirement. Only a genuinely absent artifact falls back to
-      // first creation; corruption and backend failures stay loud.
-      const exists = (await persistence.list()).some(header => header.id === sessionId)
-      if (exists) throw error
+      // lifecycle retirement. Only typed absence for this exact identity falls
+      // back to first creation; corruption and backend failures stay loud.
+      if (!(error instanceof SessionNotFoundError) || error.id !== sessionId) throw error
     }
     this.create(sessionId, agentOptions, meta)
   }

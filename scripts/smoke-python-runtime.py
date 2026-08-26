@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Keyless full-turn and snapshot smoke for the Python SDK runtime."""
+"""Keyless full-turn, restart, and snapshot smoke for the Python SDK runtime."""
 
 from __future__ import annotations
 
@@ -34,6 +34,11 @@ FS_SEARCH_TEXT = "filesystem search smoke ok"
 FS_SEARCH_MARKER = "PACKAGED_FS_SEARCH_OK"
 MCP_PROMPT = "Exercise the packaged MCP client with one external stdio server."
 MCP_TEXT = "MCP client smoke ok"
+RESTART_FIRST_PROMPT = "Remember this persisted Python SDK turn."
+RESTART_FIRST_TEXT = "Python SDK first runtime response."
+RESTART_SECOND_PROMPT = "Use the history from the prior Python SDK runtime."
+RESTART_SECOND_TEXT = "Python SDK restart history ok."
+RESTART_SESSION_ID = "python-sdk-restart"
 MINIMAL_CORDIS = (
     Path(__file__).resolve().parent.parent / "examples" / "jsonrpc-agent" / "minimal.cordis.yml"
 )
@@ -78,6 +83,10 @@ MINIMAL_SNAPSHOT_DIRECTORY = (
     Path(__file__).resolve().parent / "snapshots" / "python-sdk-single-exe" / "minimal"
 )
 MINIMAL_SNAPSHOT_FILENAMES = ("model-visible.json",)
+RESTART_SNAPSHOT_DIRECTORY = (
+    Path(__file__).resolve().parent / "snapshots" / "python-sdk-single-exe" / "restart"
+)
+RESTART_SNAPSHOT_FILENAMES = ("model-visible.json",)
 # The agent loop's dynamic runtime-context snapshot is the one model-visible message this
 # expected output cannot carry: the same composition emits it on macOS and not on Linux
 # (deepseek-harness#2488), and the file must replay on both. Everything else is compared.
@@ -343,6 +352,8 @@ def completion_chunks(body: dict[str, object]) -> list[dict[str, object]]:
         WORKFLOW_PROMPT,
         FS_SEARCH_PROMPT,
         MCP_PROMPT,
+        RESTART_FIRST_PROMPT,
+        RESTART_SECOND_PROMPT,
     }
     prompt = next(
         (candidate for candidate in user_prompts if candidate in scenario_prompts),
@@ -399,6 +410,10 @@ def completion_chunks(body: dict[str, object]) -> list[dict[str, object]]:
             "mcp__fixture__add",
             {"a": 19, "b": 23},
         )
+    if prompt == RESTART_FIRST_PROMPT:
+        return text_chunks(RESTART_FIRST_TEXT)
+    if prompt == RESTART_SECOND_PROMPT:
+        return text_chunks(RESTART_SECOND_TEXT)
     return text_chunks(EXPECTED_TEXT)
 
 
@@ -637,6 +652,27 @@ def message_text(content: object) -> str:
     return ""
 
 
+def restart_model_history(body: dict[str, object]) -> list[dict[str, str]]:
+    """Project the two-turn history relevant to the packaged restart assertion."""
+    messages = body.get("messages")
+    if not isinstance(messages, list):
+        raise AssertionError(f"restart model request has no messages: {body}")
+    relevant = {
+        ("user", RESTART_FIRST_PROMPT),
+        ("assistant", RESTART_FIRST_TEXT),
+        ("user", RESTART_SECOND_PROMPT),
+    }
+    history: list[dict[str, str]] = []
+    for message in messages:
+        if not isinstance(message, dict):
+            continue
+        role = message.get("role")
+        text = message_text(message.get("content"))
+        if isinstance(role, str) and (role, text) in relevant:
+            history.append({"role": role, "text": text})
+    return history
+
+
 def advertised_tool_names(body: dict[str, object]) -> set[str]:
     """Return the model-facing tool names advertised on one request."""
     tools = body.get("tools")
@@ -679,16 +715,30 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--scenario",
-        choices=("all", "sdk-default", "sdk-custom", "sdk-minimal", "sdk-fs-search", "sdk-mcp", "sdk-snapshot", "direct"),
+        choices=(
+            "all",
+            "sdk-default",
+            "sdk-custom",
+            "sdk-restart",
+            "sdk-minimal",
+            "sdk-fs-search",
+            "sdk-mcp",
+            "sdk-snapshot",
+            "direct",
+        ),
         default="all",
     )
     parser.add_argument("--exe", type=Path)
     parser.add_argument("--update-snapshots", action="store_true")
     args = parser.parse_args()
-    if args.scenario in {"all", "sdk-custom", "sdk-minimal", "sdk-fs-search", "sdk-snapshot", "direct"} and args.exe is None:
-        parser.error("--exe is required for custom, minimal, snapshot, and direct scenarios")
-    if args.update_snapshots and args.scenario not in {"all", "sdk-minimal", "sdk-snapshot"}:
-        parser.error("--update-snapshots requires --scenario sdk-minimal, sdk-snapshot, or all")
+    if args.scenario in {
+        "all", "sdk-custom", "sdk-restart", "sdk-minimal", "sdk-fs-search", "sdk-snapshot", "direct",
+    } and args.exe is None:
+        parser.error("--exe is required for custom, restart, minimal, snapshot, and direct scenarios")
+    if args.update_snapshots and args.scenario not in {
+        "all", "sdk-restart", "sdk-minimal", "sdk-snapshot",
+    }:
+        parser.error("--update-snapshots requires --scenario sdk-restart, sdk-minimal, sdk-snapshot, or all")
     if args.exe is not None and not args.exe.is_file():
         parser.error(f"runtime executable does not exist: {args.exe}")
 
@@ -698,6 +748,9 @@ def main() -> None:
         if args.scenario in {"all", "sdk-custom"}:
             assert args.exe is not None
             smoke_sdk_custom(model.url, args.exe.resolve())
+        if args.scenario in {"all", "sdk-restart"}:
+            assert args.exe is not None
+            smoke_sdk_restart(model.url, args.exe.resolve(), args.update_snapshots)
         if args.scenario in {"all", "sdk-minimal"}:
             assert args.exe is not None
             smoke_sdk_minimal(model.url, args.exe.resolve(), args.update_snapshots)
@@ -763,6 +816,54 @@ def smoke_sdk_custom(base_url: str, executable: Path) -> None:
         assert code_result.final_response == CODE_WORKER_TEXT, code_result.final_response
         assert workflow_result.final_response == WORKFLOW_WORKER_TEXT, workflow_result.final_response
         assert_session_log(sessions, root, EXPECTED_TEXT, CODE_WORKER_TEXT, WORKFLOW_WORKER_TEXT)
+
+
+def smoke_sdk_restart(base_url: str, executable: Path, update_snapshots: bool) -> None:
+    """Resume one bundled-default session through a second packaged runtime process."""
+    from deepseek_harness import DeepSeekHarness, DeepSeekHarnessConfig
+    from deepseek_harness_runtime import bundled_default_config_path
+
+    first_request = len(MockModelHandler.requests)
+    with tempfile.TemporaryDirectory(prefix="dsh-sdk-restart-") as temporary:
+        root = Path(temporary).resolve()
+        sessions = root / "sessions"
+        config = DeepSeekHarnessConfig(
+            provider="deepseek-official",
+            model="smoke-model",
+            cwd=str(root),
+            session_root=str(sessions),
+            cordis=str(bundled_default_config_path()),
+            runtime_bin=str(executable),
+            api_key="sk-keyless-smoke",
+            base_url=base_url,
+            request_timeout_seconds=60,
+        )
+
+        with DeepSeekHarness(config) as first_runtime:
+            first_result = first_runtime.run(RESTART_FIRST_PROMPT, session_id=RESTART_SESSION_ID)
+        with DeepSeekHarness(config) as second_runtime:
+            second_result = second_runtime.run(RESTART_SECOND_PROMPT, session_id=RESTART_SESSION_ID)
+
+        assert first_result.final_response == RESTART_FIRST_TEXT, first_result.final_response
+        assert second_result.final_response == RESTART_SECOND_TEXT, second_result.final_response
+        requests = MockModelHandler.requests[first_request:]
+        if len(requests) != 2:
+            raise AssertionError(f"restart smoke expected two model requests, received {len(requests)}")
+        history = restart_model_history(requests[1])
+        expected_history = [
+            {"role": "user", "text": RESTART_FIRST_PROMPT},
+            {"role": "assistant", "text": RESTART_FIRST_TEXT},
+            {"role": "user", "text": RESTART_SECOND_PROMPT},
+        ]
+        if history != expected_history:
+            raise AssertionError(f"fresh runtime model request lost persisted history: {history}")
+        assert_zstd_session_log(sessions)
+        compare_snapshot_files(
+            {"model-visible.json": json.dumps(history, indent=2, ensure_ascii=False) + "\n"},
+            update_snapshots,
+            RESTART_SNAPSHOT_DIRECTORY,
+            RESTART_SNAPSHOT_FILENAMES,
+        )
 
 
 def smoke_sdk_minimal(base_url: str, executable: Path, update_snapshots: bool) -> None:

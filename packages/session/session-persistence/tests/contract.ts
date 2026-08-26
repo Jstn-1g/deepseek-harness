@@ -12,7 +12,7 @@ import { describe, expect, it } from 'vitest'
 import { SESSION_FORMAT_VERSION, Session, SessionId, TOOL_NOT_STARTED, TOOL_OUTCOME_UNKNOWN } from '@deepseek-ai/dsh-session'
 import type { SessionEvent, SessionHeader, SurfaceEventType, SurfaceIntent } from '@deepseek-ai/dsh-session'
 import { CallId, MessageId, createMessage, freezeMessage } from '@deepseek-ai/dsh-llm'
-import type { SessionPersistence } from '../src/index.ts'
+import { SessionNotFoundError, type SessionPersistence } from '../src/index.ts'
 
 /** A backend under test plus its teardown. */
 export interface ContractBackend {
@@ -323,7 +323,8 @@ export function runPersistenceContract(name: string, make: () => Promise<Contrac
         const tail = await persistence.readFrom(m.id, 6)
         expect(tail.events.map(event => event.type)).toEqual(['turn/start'])
 
-        await expect(persistence.readFrom(SessionId('absent-read-from'), 0)).rejects.toThrow('not found')
+        await expect(persistence.readFrom(SessionId('absent-read-from'), 0)).rejects
+          .toBeInstanceOf(SessionNotFoundError)
         await expect(persistence.readFrom(m.id, -1)).rejects.toThrow('non-negative safe integer')
         await expect(persistence.readFrom(m.id, 1.5)).rejects.toThrow('non-negative safe integer')
       } finally {
