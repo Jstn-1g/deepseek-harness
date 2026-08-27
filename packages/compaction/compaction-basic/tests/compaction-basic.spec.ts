@@ -6,7 +6,12 @@ import type { BasicCompactionConfig } from '@deepseek-ai/dsh-compaction-basic'
 import { selectCompactableRange } from '@deepseek-ai/dsh-compaction-basic/src/region.ts'
 import { frameSummary } from '@deepseek-ai/dsh-compaction-basic/src/summarizer.ts'
 import type { SummarizationInput, SummaryResult } from '@deepseek-ai/dsh-compaction-basic/src/summarizer.ts'
-import { CompactionId, toolPairingBalancedAfter, toolPairingBalancedBefore } from '@deepseek-ai/dsh-compaction'
+import {
+  CompactionId,
+  isCompactCheckpointSource,
+  toolPairingBalancedAfter,
+  toolPairingBalancedBefore,
+} from '@deepseek-ai/dsh-compaction'
 import {
   resolveCompactSpec,
   resolveConfig,
@@ -283,6 +288,29 @@ async function compactIfNeeded(
   model: string | undefined = MODEL,
 ): Promise<CompactionResult | null> {
   return compact.compactIfNeeded(agent(session, model), trigger, SIGNAL)
+}
+
+async function checkpointedConversation(turns = 4): Promise<Session> {
+  const ctx = createContext()
+  const session = conversation(turns)
+  const nodes = session.surface.nodes
+  await service({ auto: false }, ctx).compactRegion(
+    nodes[0]!,
+    nodes[3]!,
+    agent(session, MODEL),
+  )
+  return session
+}
+
+async function twoCheckpointConversation(): Promise<Session> {
+  const ctx = createContext()
+  const session = conversation()
+  const compact = service({ auto: false }, ctx)
+  let nodes = session.surface.nodes
+  await compact.compactRegion(nodes[0]!, nodes[1]!, agent(session, MODEL))
+  nodes = session.surface.nodes
+  await compact.compactRegion(nodes[1]!, nodes[2]!, agent(session, MODEL))
+  return session
 }
 
 describe('compact configuration and defaults', () => {
@@ -700,6 +728,125 @@ describe('pressure measurement and retention', () => {
 
     await expect(compactIfNeeded(compact, conversation(4)))
       .rejects.toThrow(/still above threshold after 1 compaction attempts/)
+  })
+
+  it('declines repeated pressure checks when retention leaves only a landed checkpoint compactable', async () => {
+    const ctx = createContext()
+    const session = await checkpointedConversation()
+    const priced = ctx.tokenMeter.measure(session)
+    const checkpoint = priced.nodes[0]!
+    const checkpointMessage = session.deriveEventMessage(session.events[checkpoint.seq]!)
+    const retainedTokens = priced.nodes.slice(1)
+      .reduce((total, node) => total + node.tokens, 0)
+
+    expect(checkpointMessage).not.toBeNull()
+    expect(isCompactCheckpointSource(checkpointMessage!.source)).toBe(true)
+    const compact = service({
+      auto: false,
+      thresholdRatio: (retainedTokens + 1) / 1_000,
+      retainTokens: retainedTokens,
+    }, ctx)
+    const eventsBefore = session.events.length
+
+    await expect(compactIfNeeded(compact, session)).resolves.toBeNull()
+    await expect(compactIfNeeded(compact, session)).resolves.toBeNull()
+    expect(compact.calls).toHaveLength(0)
+    expect(session.events).toHaveLength(eventsBefore)
+  })
+
+  it('does not let a checkpoint-only overflow bypass an active compaction bracket', async () => {
+    const session = await checkpointedConversation(2)
+    session.append('user/message', createUserMessage({
+      content: [{ type: 'text', text: 'retained overflow tail' }],
+      source: { kind: 'user' },
+    }), { surfaceOp: 'append' })
+    session.append('compaction/start', {
+      compactionId: CompactionId('checkpoint-only-overflow-lock'),
+      turn: 3,
+    })
+    const compact = service({ auto: false })
+    const eventsBefore = session.events.length
+
+    await expect(compactIfNeeded(compact, session, 'context-overflow'))
+      .rejects.toThrow(/already in progress/)
+    expect(compact.calls).toHaveLength(0)
+    expect(session.events).toHaveLength(eventsBefore)
+  })
+
+  it('keeps a landed checkpoint when ordinary history joins the compactable prefix', async () => {
+    const ctx = createContext()
+    const session = await checkpointedConversation()
+    const priced = ctx.tokenMeter.measure(session)
+    const retainedTokens = priced.nodes.slice(2)
+      .reduce((total, node) => total + node.tokens, 0)
+    const selectedSeqs = priced.nodes.slice(0, 2).map(node => node.seq)
+    const compact = service({
+      auto: false,
+      thresholdRatio: (retainedTokens + priced.nodes[0]!.tokens + 1) / 1_000,
+      retainTokens: retainedTokens,
+    }, ctx)
+
+    await expect(compactIfNeeded(compact, session)).resolves.toMatchObject({
+      shadowedSeqs: selectedSeqs,
+    })
+    expect(compact.calls).toHaveLength(1)
+  })
+
+  it('consolidates two landed checkpoints when they form the compactable prefix', async () => {
+    const ctx = createContext()
+    const session = await twoCheckpointConversation()
+    const priced = ctx.tokenMeter.measure(session)
+    const selectedSeqs = priced.nodes.slice(0, 2).map(node => node.seq)
+    const selectedMessages = selectedSeqs.map(seq => session.deriveEventMessage(session.events[seq]!))
+    const retainedTokens = priced.nodes.slice(2)
+      .reduce((total, node) => total + node.tokens, 0)
+    const compact = service({
+      auto: false,
+      thresholdRatio: (retainedTokens + priced.nodes[0]!.tokens + 1) / 1_000,
+      retainTokens: retainedTokens,
+    }, ctx)
+
+    expect(selectedMessages).toHaveLength(2)
+    expect(selectedMessages.every(message =>
+      message !== null && isCompactCheckpointSource(message.source))).toBe(true)
+    await expect(compactIfNeeded(compact, session)).resolves.toMatchObject({
+      shadowedSeqs: selectedSeqs,
+    })
+    expect(compact.calls).toHaveLength(1)
+  })
+
+  it('ignores an empty assistant node beside a checkpoint when deciding usefulness', async () => {
+    const ctx = createContext()
+    const session = await checkpointedConversation(2)
+    session.append('step/start', { turn: 3, step: 1 })
+    session.append('assistant/message', {
+      turn: 3,
+      step: 1,
+      message: createMessage({
+        role: 'assistant',
+        content: [],
+        source: { kind: 'model', provider: MODEL, model: MODEL },
+      }),
+    }, { surfaceOp: 'append' })
+    session.append('step/end', { turn: 3, step: 1 })
+    session.append('turn/end', { turn: 3, reason: { kind: 'completed' } })
+    session.append('turn/start', { turn: 4 })
+    session.append('user/message', createUserMessage({
+      content: [{ type: 'text', text: 'retained tail '.repeat(40) }],
+      source: { kind: 'user' },
+    }), { surfaceOp: 'append' })
+
+    const priced = ctx.tokenMeter.measure(session)
+    expect(priced.nodes[1]!.tokens).toBe(0)
+    const retainedTokens = priced.nodes[2]!.tokens
+    const compact = service({
+      auto: false,
+      thresholdRatio: (retainedTokens + 1) / 1_000,
+      retainTokens: retainedTokens,
+    }, ctx)
+
+    await expect(compactIfNeeded(compact, session)).resolves.toBeNull()
+    expect(compact.calls).toHaveLength(0)
   })
 
   it('rounds a retention cut head-ward to preserve tool-call/result pairing', async () => {

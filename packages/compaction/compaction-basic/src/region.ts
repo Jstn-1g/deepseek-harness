@@ -11,6 +11,7 @@ import {
   CompactionId,
   ManualCompactionError,
   compactCheckpointSource,
+  isCompactCheckpointSource,
   toolPairingBalancedAfter,
   toolPairingBalancedBefore,
 } from '@deepseek-ai/dsh-compaction'
@@ -95,7 +96,7 @@ interface TransactionFailure {
  * @param session - session supplying authoritative current surface positions.
  * @param measurement - unified pressure and surface measurement from the conversation meter.
  * @param retainTokens - minimum recent tail budget retained verbatim.
- * @returns the inclusive positional seq range to compact, or `null`.
+ * @returns the inclusive positional seq range, or `null` for empty input or one prior checkpoint.
  */
 export function selectCompactableRange(
   session: Session,
@@ -127,6 +128,19 @@ export function selectCompactableRange(
     keepFromIdx -= 1
   }
   if (keepFromIdx === 0) return null
+
+  // The summarizer sees only derived messages. Empty input or one prior checkpoint has nothing
+  // useful to merge, while multiple checkpoints can still consolidate.
+  const derivedMessages = surfaceNodes.slice(0, keepFromIdx)
+    // Surface sequences are valid log indexes by construction.
+    // oxlint-disable-next-line typescript/no-non-null-assertion
+    .map(seq => session.deriveEventMessage(session.events[seq]!))
+    .filter((message): message is Message => message !== null)
+  const [onlyMessage] = derivedMessages
+  if (derivedMessages.length === 0
+    || (derivedMessages.length === 1
+      && onlyMessage !== undefined
+      && isCompactCheckpointSource(onlyMessage.source))) return null
 
   // oxlint-disable-next-line typescript/no-non-null-assertion
   const first = surfaceNodes[0]!
