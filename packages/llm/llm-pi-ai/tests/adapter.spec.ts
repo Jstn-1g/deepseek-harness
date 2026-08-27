@@ -9,7 +9,7 @@ import type {
   SaveImageAttachment,
   StoredImageAttachment,
 } from '@deepseek-ai/dsh-attachment'
-import LlmRuntime, { createUserMessage, CONTEXT_WINDOW_EXCEEDED_CODE, LlmError, ReasoningEffortId, userAgent } from '@deepseek-ai/dsh-llm'
+import LlmRuntime, { CallId, createMessage, createUserMessage, CONTEXT_WINDOW_EXCEEDED_CODE, LlmError, ReasoningEffortId, userAgent } from '@deepseek-ai/dsh-llm'
 import * as LlmPiAi from '@deepseek-ai/dsh-llm-pi-ai'
 import { PiAiAdapter } from '@deepseek-ai/dsh-llm-pi-ai'
 import { MAX_TIMER_DELAY_MS } from '@deepseek-ai/dsh-timeout'
@@ -652,6 +652,99 @@ describe('provider profile lifecycle', () => {
     await prompt('off')
     expect(server.requests[1]).toMatchObject({ thinking: { type: 'disabled' } })
     expect(server.requests[1]).not.toHaveProperty('reasoning_effort')
+  })
+
+  it('adds the declared reasoning_content fallback to cross-provider tool-call history', async () => {
+    vi.stubEnv('PI_TEST_KEY', 'test-key')
+    const server = await mockServer([{ events: textEvents }, { events: textEvents }])
+    const ctx = new Context()
+    await ctx.plugin(LlmRuntime)
+    const profile: LlmPiAi.PiAiProviderProfile = {
+      apiKeyEnv: 'PI_TEST_KEY',
+      api: 'openai-completions',
+      baseURL: `${server.url}/v1`,
+      models: [{
+        id: 'deepseek-v4-flash',
+        reasoningEfforts: { off: null, high: 'high' },
+      }],
+    }
+    await ctx.plugin(LlmPiAi, {
+      providers: {
+        openrouter: {},
+        'b-ai-undescribed': profile,
+        'b-ai': {
+          ...profile,
+          compat: {
+            thinkingFormat: 'deepseek',
+            requiresReasoningContentOnAssistantMessages: true,
+          },
+        },
+      },
+    })
+    const messages = [
+      createMessage({
+        role: 'assistant',
+        content: [
+          { type: 'reasoning', text: 'reasoning from the source provider' },
+          { type: 'tool-call', id: CallId('call-1'), name: 'lookup', arguments: '{}' },
+        ],
+        source: {
+          kind: 'model',
+          provider: 'openrouter',
+          model: 'stealth/ox-alpha',
+          replayState: {
+            response: {
+              kind: 'pi-ai',
+              version: 2,
+              api: 'openai-completions',
+              provider: 'openrouter',
+              model: 'stealth/ox-alpha',
+              stopReason: 'toolUse',
+            },
+            blocks: [
+              { type: 'reasoning', thinkingSignature: 'reasoning_content' },
+              { type: 'tool-call' },
+            ],
+          },
+        },
+      }),
+      createUserMessage({
+        content: [{
+          type: 'tool-result',
+          toolCallId: CallId('call-1'),
+          content: [{ type: 'text', text: 'done' }],
+        }],
+        source: { kind: 'plugin', plugin: 'test' },
+      }),
+    ]
+    const request = async (provider: string): Promise<void> => {
+      await assemble(ctx, {
+        provider,
+        model: 'deepseek-v4-flash',
+        reasoningEffort: ReasoningEffortId('high'),
+        messages,
+      })
+    }
+
+    await request('b-ai-undescribed')
+    await request('b-ai')
+
+    const undescribed = server.requests[0] as { messages: Record<string, unknown>[] }
+    const declared = server.requests[1] as { messages: Record<string, unknown>[] }
+    const undescribedAssistant = undescribed.messages[0]
+    const declaredAssistant = declared.messages[0]
+    expect(undescribedAssistant).toMatchObject({
+      role: 'assistant',
+      content: 'reasoning from the source provider',
+    })
+    expect(Array.isArray(undescribedAssistant?.['tool_calls'])).toBe(true)
+    expect(undescribedAssistant).not.toHaveProperty('reasoning_content')
+    expect(declaredAssistant).toMatchObject({
+      role: 'assistant',
+      content: 'reasoning from the source provider',
+      reasoning_content: '',
+    })
+    expect(Array.isArray(declaredAssistant?.['tool_calls'])).toBe(true)
   })
 
   it('keeps the system role on a declared route whose gateway rejects the developer one', async () => {
