@@ -649,19 +649,28 @@ describe('JsonlSessionPersistence: default Zstandard encoding', () => {
     expect((await ctx.sessionPersistence.load(header.id)).events).toEqual([...oneTurnLog(), ...secondTurn])
   })
 
-  it('skips empty, incomplete, and non-header compressed artifacts while rejecting malformed header frames', async () => {
+  it('isolates malformed compressed headers while preserving healthy catalog entries', async () => {
     const root = await freshRoot()
+    const ctx = await mount(root)
+    const healthy = meta('healthy-header')
+    await ctx.sessionPersistence.create(healthy)
+    await ctx.sessionPersistence.append(healthy.id, oneTurnLog())
     for (const [id, content] of [
       ['empty', Buffer.alloc(0)],
       ['partial', MAGIC],
+      ['invalid-framing', Buffer.alloc(8)],
       ['not-header', await compressZstdFrame('{"type":"turn/start"}\n')],
     ] as const) {
       const sessionId = SessionId(id)
       await mkdir(sessionDir(root, undefined, sessionId), { recursive: true })
       await writeFile(logPath(root, undefined, sessionId, 'zstd'), content)
     }
-    const ctx = await mount(root)
-    expect(await ctx.sessionPersistence.list()).toEqual([])
+    const warn = vi.spyOn(ctx.logger, 'warn').mockImplementation(() => undefined)
+    await expect(ctx.sessionPersistence.list()).resolves.toMatchObject([healthy])
+    expect(warn).toHaveBeenCalledTimes(4)
+    await expect(ctx.sessionPersistence.listSnapshots())
+      .resolves.toMatchObject([{ header: healthy }])
+    expect(warn).toHaveBeenCalledTimes(4)
 
     const twoLinesId = SessionId('two-lines')
     await mkdir(sessionDir(root, undefined, twoLinesId), { recursive: true })
@@ -670,7 +679,9 @@ describe('JsonlSessionPersistence: default Zstandard encoding', () => {
       JSON.stringify({ type: 'turn/start' }),
       '',
     ].join('\n')))
-    await expect(ctx.sessionPersistence.list()).rejects.toThrow(/first frame is not exactly one header line/)
+    await expect(ctx.sessionPersistence.list()).resolves.toMatchObject([healthy])
+    expect(warn).toHaveBeenCalledTimes(5)
+    expect(String(warn.mock.calls.at(-1)?.[0])).toMatch(/first frame is not exactly one header line/)
     await expect(ctx.sessionPersistence.load(SessionId('two-lines')))
       .rejects.toThrow(/first frame is not exactly one header line/)
   })
@@ -691,7 +702,7 @@ describe('JsonlSessionPersistence: default Zstandard encoding', () => {
       .rejects.toThrow(/empty or header-less Zstandard session log/)
     await expect(ctx.sessionPersistence.load(SessionId('empty-header')))
       .rejects.toThrow(/first frame is not exactly one header line/)
-    await expect(ctx.sessionPersistence.list()).rejects.toThrow(/header frame failed validation/)
+    await expect(ctx.sessionPersistence.list()).rejects.toThrow(/no catalogable header/)
   })
 })
 

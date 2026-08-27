@@ -363,10 +363,14 @@ export class SessionLogScanner {
     for (const event of decoded) {
       if (event.seq !== this.events.length) {
         const expected = this.events.length
+        const overlap = event.seq < expected
         this.events.length = rowStart
         this.issue = new Error(
           `corrupt session log: seq gap in committed region at line ${this.eventLine} `
-          + `(expected ${expected}, got ${event.seq})`,
+          + `(expected ${expected}, got ${event.seq})`
+          + (overlap
+            ? '; observed a non-monotonic overlap, so automatic history selection is unsafe'
+            : ''),
         )
         if (decoded.some(candidate => candidate.type === 'turn/end')) throw this.issue
         return

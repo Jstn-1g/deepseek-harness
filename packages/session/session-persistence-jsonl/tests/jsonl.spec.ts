@@ -223,6 +223,22 @@ describe('JsonlSessionPersistence: format helpers', () => {
     await fiber.dispose()
   })
 
+  it('keeps a null header line a corruption, not a format refusal', async () => {
+    const absoluteRoot = await freshRoot()
+    const ctx = new Context()
+    await ctx.plugin(SessionStore)
+    const fiber = await ctx.plugin(JsonlSessionPersistence, { root: absoluteRoot, compression: 'none' })
+    const id = SessionId('null-header')
+    const path = rawLogPath(resolve(absoluteRoot), '/work', id)
+    await mkdir(dirname(path), { recursive: true })
+    await writeFile(path, 'null\n')
+
+    const failure = await ctx.sessionPersistence.load(id).then(() => undefined, (error: unknown) => error as Error)
+    expect(failure?.name).not.toBe('SessionFormatUnsupportedError')
+    expect(failure?.message).toContain('first line is not a session header')
+    await fiber.dispose()
+  })
+
   it('names a foreign-version header by its stringified non-string id', async () => {
     const absoluteRoot = await freshRoot()
     const ctx = new Context()
@@ -285,6 +301,16 @@ describe('JsonlSessionPersistence: durability and crash semantics', () => {
     expect((await stat(dir)).isDirectory()).toBe(true)
     expect((await stat(rawLogPath(root, '/work', m.id))).isFile()).toBe(true)
     expect((await ctx.sessionPersistence.list()).map(h => h.id)).toContain(m.id)
+  })
+
+  it('prepares a persisted session through the backend service boundary', async () => {
+    const m = meta('prepare-direct', '/work')
+    await ctx.sessionPersistence.create(m)
+    await ctx.sessionPersistence.append(m.id, oneTurnLog())
+
+    const preparation = await ctx.sessionPersistence.prepare(m.id)
+    expect(preparation.session.header).toMatchObject(m)
+    preparation[Symbol.dispose]()
   })
 
   it('readRaw returns the stored artifact text verbatim with its original filename', async () => {
@@ -855,6 +881,29 @@ describe('JsonlSessionPersistence: scanLog unit', () => {
     ].join('\n'))) }).toThrow(/seq gap in committed region/)
   })
 
+  it('distinguishes a backward overlap from a forward gap without selecting a history', () => {
+    const header = Buffer.from(`${JSON.stringify(toHeaderLine(meta('scanner-seq-direction')))}\n`)
+    const first = JSON.stringify({ type: 'turn/start', seq: 0, time: 1, data: { turn: 1 } })
+    const scanFault = (seq: number): Error => {
+      const scanner = new SessionLogScanner(header)
+      scanner.write(Buffer.from(`${first}\n`))
+      try {
+        scanner.write(Buffer.from(`${JSON.stringify({
+          type: 'turn/end',
+          seq,
+          time: 2,
+          data: { turn: 1, reason: { kind: 'completed' } },
+        })}\n`))
+      } catch (error) {
+        return error as Error
+      }
+      throw new Error('expected the committed sequence fault to reject')
+    }
+
+    expect(scanFault(0).message).toMatch(/expected 1, got 0.*non-monotonic overlap.*unsafe/)
+    expect(scanFault(2).message).toMatch(/expected 1, got 2\)$/)
+  })
+
   it('incrementally scans records split across reusable decoder chunks', () => {
     const header = Buffer.from(`${JSON.stringify(toHeaderLine(meta('incremental')))}\n`)
     const body = Buffer.from(`${oneTurnLog().map(event => JSON.stringify(event)).join('\n').replace('"hi"', '"你好"')}\n`)
@@ -940,6 +989,18 @@ describe('JsonlSessionPersistence: scanLog unit', () => {
     // The preset decides the resumed session's tools and prompt; dropping it
     // on disk would restore a composition the logged history contradicts.
     expect(scanLog(Buffer.from(log)).meta.agentPreset).toBe('minimal')
+  })
+
+  it('round-trips a subagent origin in the session header', () => {
+    const line = toHeaderLine({
+      version: 0,
+      id: SessionId('subagent-origin'),
+      createdAt: 1,
+      delegationDepth: 1,
+      origin: 'subagent',
+    })
+
+    expect(scanLog(Buffer.from(`${JSON.stringify(line)}\n`)).meta.origin).toBe('subagent')
   })
 
   it('rejects a session header whose agentPreset is not a string', () => {
@@ -1283,6 +1344,62 @@ describe('JsonlSessionPersistence: edge cases', () => {
 
     const ids = (await ctx.sessionPersistence.list()).map(x => x.id).sort()
     expect(ids).toEqual(['real'])
+  })
+
+  it('rejects a one-artifact corrupt raw root instead of presenting it as empty', async () => {
+    const id = SessionId('bad-header-only')
+    await mkdir(sessionDir(root, undefined, id), { recursive: true })
+    await writeFile(rawLogPath(root, undefined, id), 'not json\n')
+
+    await expect(ctx.sessionPersistence.list()).rejects.toThrow(/non-empty persistence root.*no catalogable header/)
+  })
+
+  it('does not isolate a header read I/O failure as if it were format corruption', async () => {
+    const healthy = meta('header-read-io')
+    await ctx.sessionPersistence.create(healthy)
+    await ctx.sessionPersistence.append(healthy.id, oneTurnLog())
+    const persistence = ctx.sessionPersistence as unknown as {
+      readFirstLine(path: string, signal?: AbortSignal): Promise<string | undefined>
+    }
+    const reason = Object.assign(new Error('simulated header read permission denial'), { code: 'EACCES' })
+    vi.spyOn(persistence, 'readFirstLine').mockRejectedValue(reason)
+
+    await expect(ctx.sessionPersistence.list()).rejects.toBe(reason)
+  })
+
+  it('rejects a catalogued id that collides with a header-corrupt directory', async () => {
+    const id = SessionId('Catalog-Collision')
+    const healthy = meta(id, '/healthy')
+    await ctx.sessionPersistence.create(healthy)
+    await ctx.sessionPersistence.append(id, oneTurnLog())
+    await mkdir(sessionDir(root, '/corrupt', id), { recursive: true })
+    await writeFile(rawLogPath(root, '/corrupt', id), 'not json\n')
+
+    await expect(ctx.sessionPersistence.list()).rejects.toThrow(
+      /ambiguous JSONL session id "Catalog-Collision".*catalogued and header-corrupt/s,
+    )
+  })
+
+  it('uses physical identity rather than folded directory spelling for corrupt-id collisions', async () => {
+    const id = SessionId('Folded-ID')
+    const healthy = meta(id, '/healthy-folded')
+    await ctx.sessionPersistence.create(healthy)
+    await ctx.sessionPersistence.append(id, oneTurnLog())
+    const folded = encodeSegment(id).toLowerCase()
+    for (const cwd of ['/corrupt-folded-a', '/corrupt-folded-b']) {
+      const dir = join(projectDir(root, cwd), folded)
+      await mkdir(dir, { recursive: true })
+      await writeFile(join(dir, 'session.jsonl'), 'not json\n')
+    }
+    const persistence = ctx.sessionPersistence as unknown as {
+      sameFile(path: string, expectedPath: string, signal?: AbortSignal): Promise<boolean>
+    }
+    const sameFile = vi.spyOn(persistence, 'sameFile').mockResolvedValue(false)
+
+    await expect(ctx.sessionPersistence.list()).resolves.toMatchObject([healthy])
+    expect(sameFile).toHaveBeenCalledTimes(2)
+    sameFile.mockResolvedValue(true)
+    await expect(ctx.sessionPersistence.list()).rejects.toThrow(/catalogued and header-corrupt/)
   })
 
   it('list reads a header line longer than the 8KB read chunk', async () => {

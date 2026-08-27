@@ -1,0 +1,6 @@
+# Bilingual-pair consistency record (docs/i18n/README.md): the git blob hash of each
+# side as of the last confirmed-consistent state. Both languages carry equal authority;
+# after editing either side, bring the other along and re-record with:
+#   pnpm run verify-translation-pairing --write .agents/notes/implemented/bug-fix/2026-08-27-jsonl-corrupt-header-isolation.md
+2026-08-27-jsonl-corrupt-header-isolation.md: 747ea702b8b4a9f088a64e27a3e567cb8d64e7fd
+2026-08-27-jsonl-corrupt-header-isolation.zh.md: 293676a030f29d9fc11efbd10b9695d3bc5e8ab3

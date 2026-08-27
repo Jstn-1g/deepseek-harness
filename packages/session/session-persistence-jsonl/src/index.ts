@@ -10,7 +10,7 @@ import { Context } from '@deepseek-ai/cordis'
 import z from '@deepseek-ai/schemastery'
 import { readdirSync } from 'node:fs'
 import { open, mkdir, readFile, readdir, realpath, link, rm, stat, truncate } from 'node:fs/promises'
-import { dirname, join, resolve } from 'node:path'
+import { basename, dirname, join, resolve } from 'node:path'
 import { performance } from 'node:perf_hooks'
 import { scheduler } from 'node:timers/promises'
 import { randomBytes } from 'node:crypto'
@@ -29,6 +29,7 @@ import {
 } from './format.ts'
 import {
   compressZstdFrame, createZstdFrameDecoder, decompressZstdFrame, decompressZstdPrefix, scanZstdFrames,
+  type ZstdFrameRange,
 } from './zstd.ts'
 import { ensureDurableDirectoryWin32, publishNewFileWin32 } from './win32.ts'
 
@@ -42,6 +43,20 @@ const DEFAULT_COMPRESSION: JsonlCompression = 'zstd'
  * remains an indivisible synchronous decode.
  */
 const ZSTD_DECODE_YIELD_INTERVAL_MS = 500
+
+/** Fold the encoded-id alphabet without changing arbitrary Unicode directory names. */
+function foldEncodedSegmentCase(segment: string): string {
+  return segment.replace(/[A-Z]/g, letter => letter.toLowerCase())
+}
+
+/** A proven header-format fault that catalog discovery may isolate from unrelated sessions. */
+class CatalogHeaderFormatError extends Error {}
+
+interface CatalogFailure {
+  readonly dir: string
+  readonly path: string
+  readonly reason: string
+}
 
 /** Assert that the independently decodable first frame contains only the header record. */
 function assertZstdHeaderFrame(plaintext: Buffer): void {
@@ -144,6 +159,7 @@ export class JsonlSessionPersistence extends SessionPersistence implements Persi
   private compression: JsonlCompression
   private coordinator: PersistenceCoordinator<JsonlTornMarker>
   private rootEncodingCheck: Promise<void> | undefined
+  private warnedCatalogFailurePaths = new Set<string>()
 
   constructor(ctx: Context, public config: Config) {
     super(ctx)
@@ -475,6 +491,8 @@ export class JsonlSessionPersistence extends SessionPersistence implements Persi
     signal?.throwIfAborted()
     const artifacts: Array<{ header: SessionHeader; path: string }> = []
     const ids = new Set<SessionId>()
+    const failures: CatalogFailure[] = []
+    const failuresBySegment = new Map<string, string[]>()
     for (const project of await this.listProjectDirs(signal)) {
       signal?.throwIfAborted()
       for (const dir of await this.listSessionDirs(project, signal)) {
@@ -488,13 +506,38 @@ export class JsonlSessionPersistence extends SessionPersistence implements Persi
         signal?.throwIfAborted()
         if (!pathExists) continue
         // Read only headers so listing scales with session count, not log size.
-        const first = this.compression === 'zstd'
-          ? await this.readFirstZstdLine(path, signal)
-          : await this.readFirstLine(path, signal)
+        let first: string | undefined
+        try {
+          first = this.compression === 'zstd'
+            ? await this.readFirstZstdLine(path, signal)
+            : await this.readFirstLine(path, signal)
+        } catch (error) {
+          if (!(error instanceof CatalogHeaderFormatError)) throw error
+          this.addCatalogFailure(failures, failuresBySegment, {
+            dir,
+            path,
+            reason: error.message,
+          })
+          continue
+        }
         signal?.throwIfAborted()
-        if (first === undefined) continue // empty/half-written file
+        if (first === undefined) {
+          this.addCatalogFailure(failures, failuresBySegment, {
+            dir,
+            path,
+            reason: 'artifact has no complete header record',
+          })
+          continue
+        }
         const meta = parseHeaderMeta(first)
-        if (meta === undefined) continue // not a session header
+        if (meta === undefined) {
+          this.addCatalogFailure(failures, failuresBySegment, {
+            dir,
+            path,
+            reason: 'first record is not a well-formed session header',
+          })
+          continue
+        }
         await this.assertStoredIdentity(path, meta, undefined, signal)
         signal?.throwIfAborted()
         if (ids.has(meta.id)) {
@@ -505,7 +548,54 @@ export class JsonlSessionPersistence extends SessionPersistence implements Persi
       }
     }
     signal?.throwIfAborted()
+    if (artifacts.length === 0) {
+      const first = failures[0]
+      if (first !== undefined) throw this.noCatalogableSessions(first, failures.length)
+    }
+    for (const artifact of artifacts) {
+      const encoded = encodeSegment(artifact.header.id)
+      const candidates = failuresBySegment.get(foldEncodedSegmentCase(encoded)) ?? []
+      for (const failedDir of candidates) {
+        const candidate = join(dirname(failedDir), encoded)
+        if (candidate === failedDir || await this.sameFile(candidate, failedDir, signal)) {
+          throw new Error(
+            `ambiguous JSONL session id "${artifact.header.id}" appears in both a catalogued and `
+            + 'header-corrupt project directory',
+          )
+        }
+      }
+    }
+    signal?.throwIfAborted()
     return artifacts
+  }
+
+  /** Record one isolated format fault and emit at most one warning per physical artifact path. */
+  private addCatalogFailure(
+    failures: CatalogFailure[],
+    failuresBySegment: Map<string, string[]>,
+    failure: CatalogFailure,
+  ): void {
+    failures.push(failure)
+    const segment = foldEncodedSegmentCase(basename(failure.dir))
+    const indexed = failuresBySegment.get(segment)
+    if (indexed === undefined) failuresBySegment.set(segment, [failure.dir])
+    else indexed.push(failure.dir)
+    if (this.warnedCatalogFailurePaths.has(failure.path)) return
+    this.warnedCatalogFailurePaths.add(failure.path)
+    this.ctx.logger.warn(
+      `${this.name}: skipping session artifact ${JSON.stringify(failure.path)} during catalog discovery: `
+      + `${failure.reason}; targeted reads still reject it, so preserve the artifact outside the active root `
+      + 'before attempting format-aware recovery',
+    )
+  }
+
+  private noCatalogableSessions(first: CatalogFailure, count: number): Error {
+    return new Error(
+      `${this.name}: refusing to treat a non-empty persistence root as empty: ${count} configured `
+      + `${count === 1 ? 'artifact has' : 'artifacts have'} no catalogable header `
+      + `(first: ${JSON.stringify(first.path)}; ${first.reason}); preserve the artifacts outside `
+      + 'the active root before attempting format-aware recovery',
+    )
   }
 
   // --- materialization / append / repair (file mechanics) ---
@@ -749,7 +839,12 @@ export class JsonlSessionPersistence extends SessionPersistence implements Persi
         signal?.throwIfAborted()
         content = Buffer.concat([content, chunk.subarray(0, bytesRead)])
         signal?.throwIfAborted()
-        const first = scanZstdFrames(content, 1).frames[0]
+        let first: ZstdFrameRange | undefined
+        try {
+          first = scanZstdFrames(content, 1).frames[0]
+        } catch (error) {
+          throw new CatalogHeaderFormatError('Zstandard header framing is invalid', { cause: error })
+        }
         signal?.throwIfAborted()
         if (first === undefined) continue
         let plaintext: Buffer
@@ -759,10 +854,17 @@ export class JsonlSessionPersistence extends SessionPersistence implements Persi
         } catch (error) {
           /* v8 ignore next -- decoder failure plus concurrent abort is timing-dependent */
           if (signal?.aborted) signal.throwIfAborted()
-          throw new Error('corrupt Zstandard session log: header frame failed validation', { cause: error })
+          throw new CatalogHeaderFormatError('Zstandard header frame failed validation', { cause: error })
         }
         signal?.throwIfAborted()
-        assertZstdHeaderFrame(plaintext)
+        try {
+          assertZstdHeaderFrame(plaintext)
+        } catch (error) {
+          throw new CatalogHeaderFormatError(
+            'Zstandard first frame is not exactly one header line',
+            { cause: error },
+          )
+        }
         return plaintext.subarray(0, -1).toString('utf8')
       }
     } finally {
