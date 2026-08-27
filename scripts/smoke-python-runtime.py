@@ -47,6 +47,27 @@ SNAPSHOT_SESSION_ID = "advanced-executable"
 SNAPSHOT_DIRECT_CHILD_PROMPT = "Reply with exactly DIRECT_CHILD_OK and nothing else."
 SNAPSHOT_WORKFLOW_CHILD_PROMPT = "Reply with exactly WORKFLOW_CHILD_OK and nothing else."
 SNAPSHOT_FINAL_TEXT = "ADVANCED_EXECUTABLE_OK"
+MAX_TOKENS_TOOL_CONTINUATION_PROMPT = (
+    "Reach max-tokens, continue in this turn, call todo_write once, and report its result."
+)
+MAX_TOKENS_TOOL_CONTINUATION_SESSION_ID = "max-tokens-tool-continuation-executable"
+MAX_TOKENS_TOOL_CONTINUATION_STEER = (
+    "Continue the same turn, call todo_write once, then read its result."
+)
+MAX_TOKENS_TOOL_CONTINUATION_FIRST_TEXT = (
+    "The response reached the output limit before the task was complete."
+)
+MAX_TOKENS_TOOL_CONTINUATION_FINAL_TEXT = (
+    "Observed tool result: 0 pending, 1 in progress, 0 completed."
+)
+MAX_TOKENS_TOOL_CONTINUATION_HOOKS = (
+    Path(__file__).resolve().parent.parent
+    / "examples"
+    / "acp-agent"
+    / "tests"
+    / "fixtures"
+    / "max-tokens-tool-continuation.codex-hooks.json"
+)
 SNAPSHOT_PLUGIN_CODE = """\
 return (ctx) => {
   harness.registerTool(ctx, harness.defineTool({
@@ -78,6 +99,17 @@ MINIMAL_SNAPSHOT_DIRECTORY = (
     Path(__file__).resolve().parent / "snapshots" / "python-sdk-single-exe" / "minimal"
 )
 MINIMAL_SNAPSHOT_FILENAMES = ("model-visible.json",)
+MAX_TOKENS_TOOL_CONTINUATION_SNAPSHOT_DIRECTORY = (
+    Path(__file__).resolve().parent
+    / "snapshots"
+    / "python-sdk-single-exe"
+    / "max-tokens-tool-continuation"
+)
+MAX_TOKENS_TOOL_CONTINUATION_SNAPSHOT_FILENAMES = (
+    "result.json",
+    "session.jsonl",
+    "model-visible.json",
+)
 # The agent loop's dynamic runtime-context snapshot is the one model-visible message this
 # expected output cannot carry: the same composition emits it on macOS and not on Linux
 # (deepseek-harness#2488), and the file must replay on both. Everything else is compared.
@@ -260,6 +292,53 @@ def mcp_cordis(server_script: Path) -> str:
     ], indent=2)
 
 
+def max_tokens_tool_continuation_cordis(sessions: Path) -> str:
+    """Build the exact packaged-runtime sticky-outcome composition."""
+    return json.dumps([
+        {
+            "id": "sdk-jsonrpc-server",
+            "name": "@deepseek-ai/dsh-sdk-jsonrpc-server",
+        },
+        {
+            "id": "agent-core",
+            "name": "@deepseek-ai/dsh-agent-spine-demo",
+            "config": {
+                "workspaceContext": False,
+                "skills": {"enabled": False},
+                "toolBash": False,
+                "toolJobs": False,
+            },
+        },
+        {
+            "id": "sessions",
+            "name": "@deepseek-ai/dsh-session-persistence-jsonl",
+            "config": {"root": str(sessions), "compression": "none"},
+        },
+        {
+            "id": "subprocess",
+            "name": "@deepseek-ai/dsh-subprocess-local",
+        },
+        {
+            "id": "bash",
+            "name": "@deepseek-ai/dsh-bash-local",
+            "config": {"timeoutMs": 60_000},
+        },
+        {
+            "id": "tool-todo",
+            "name": "@deepseek-ai/dsh-tool-todo",
+            "config": {"allowParallelInProgress": True},
+        },
+        {
+            "id": "max-tokens-tool-continuation-hook",
+            "name": "@deepseek-ai/dsh-hooks-codex",
+            "config": {
+                "configPath": str(MAX_TOKENS_TOOL_CONTINUATION_HOOKS),
+                "model": "smoke-model",
+            },
+        },
+    ], indent=2)
+
+
 class MockModelHandler(BaseHTTPRequestHandler):
     """Return deterministic text, worker, and orchestration completions."""
 
@@ -294,6 +373,11 @@ def completion_chunks(body: dict[str, object]) -> list[dict[str, object]]:
     if latest.get("role") == "tool":
         call_id, tool_name = latest_tool_call(messages)
         tool_text = message_text(latest.get("content"))
+        max_tokens_continuation = max_tokens_tool_continuation_followup(
+            call_id, tool_name, tool_text,
+        )
+        if max_tokens_continuation is not None:
+            return max_tokens_continuation
         mcp = mcp_tool_followup(call_id, tool_name, tool_text)
         if mcp is not None:
             return mcp
@@ -335,6 +419,18 @@ def completion_chunks(body: dict[str, object]) -> list[dict[str, object]]:
             "bash",
             {"command": MINIMAL_BASH_COMMAND},
         )
+    if message_text(latest.get("content")) == MAX_TOKENS_TOOL_CONTINUATION_STEER:
+        assert_advertised_tool(body, "todo_write")
+        return tool_call_chunks(
+            "max-tokens-tool-continuation-todo",
+            "todo_write",
+            {
+                "todos": [{
+                    "content": "verify sticky continuation",
+                    "status": "in_progress",
+                }],
+            },
+        )
     scenario_prompts = {
         SNAPSHOT_DIRECT_CHILD_PROMPT,
         SNAPSHOT_WORKFLOW_CHILD_PROMPT,
@@ -343,6 +439,7 @@ def completion_chunks(body: dict[str, object]) -> list[dict[str, object]]:
         WORKFLOW_PROMPT,
         FS_SEARCH_PROMPT,
         MCP_PROMPT,
+        MAX_TOKENS_TOOL_CONTINUATION_PROMPT,
     }
     prompt = next(
         (candidate for candidate in user_prompts if candidate in scenario_prompts),
@@ -399,7 +496,25 @@ def completion_chunks(body: dict[str, object]) -> list[dict[str, object]]:
             "mcp__fixture__add",
             {"a": 19, "b": 23},
         )
+    if prompt == MAX_TOKENS_TOOL_CONTINUATION_PROMPT:
+        return max_tokens_text_chunks(MAX_TOKENS_TOOL_CONTINUATION_FIRST_TEXT)
     return text_chunks(EXPECTED_TEXT)
+
+
+def max_tokens_tool_continuation_followup(
+    call_id: str,
+    tool_name: str,
+    tool_text: str,
+) -> list[dict[str, object]] | None:
+    """Require the post-tool model request to carry the real todo result."""
+    if call_id != "max-tokens-tool-continuation-todo":
+        return None
+    if tool_name != "todo_write" or "0 pending, 1 in progress, 0 completed" not in tool_text:
+        raise AssertionError(
+            "max-token continuation received an unexpected todo result: "
+            f"{tool_name}: {tool_text}"
+        )
+    return text_chunks(MAX_TOKENS_TOOL_CONTINUATION_FINAL_TEXT)
 
 
 def mcp_tool_followup(
@@ -579,6 +694,18 @@ def text_chunks(text: str) -> list[dict[str, object]]:
     ]
 
 
+def max_tokens_text_chunks(text: str) -> list[dict[str, object]]:
+    """Build a complete text response cut off by the provider output limit."""
+    return [
+        {"choices": [{"delta": {"role": "assistant", "content": None, "reasoning_content": ""}}]},
+        {"choices": [{"delta": {"content": text}}]},
+        {
+            "choices": [{"delta": {"content": ""}, "finish_reason": "length"}],
+            "usage": {"prompt_tokens": 3, "completion_tokens": 3},
+        },
+    ]
+
+
 def tool_call_chunks(call_id: str, name: str, arguments: dict[str, object]) -> list[dict[str, object]]:
     """Build a complete streaming function-call response."""
     return [
@@ -679,16 +806,32 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--scenario",
-        choices=("all", "sdk-default", "sdk-custom", "sdk-minimal", "sdk-fs-search", "sdk-mcp", "sdk-snapshot", "direct"),
+        choices=(
+            "all",
+            "sdk-default",
+            "sdk-custom",
+            "sdk-minimal",
+            "sdk-fs-search",
+            "sdk-mcp",
+            "sdk-snapshot",
+            "sdk-max-tokens",
+            "direct",
+        ),
         default="all",
     )
     parser.add_argument("--exe", type=Path)
     parser.add_argument("--update-snapshots", action="store_true")
     args = parser.parse_args()
-    if args.scenario in {"all", "sdk-custom", "sdk-minimal", "sdk-fs-search", "sdk-snapshot", "direct"} and args.exe is None:
+    if args.scenario in {
+        "all", "sdk-custom", "sdk-minimal", "sdk-fs-search", "sdk-snapshot", "sdk-max-tokens", "direct",
+    } and args.exe is None:
         parser.error("--exe is required for custom, minimal, snapshot, and direct scenarios")
-    if args.update_snapshots and args.scenario not in {"all", "sdk-minimal", "sdk-snapshot"}:
-        parser.error("--update-snapshots requires --scenario sdk-minimal, sdk-snapshot, or all")
+    if args.update_snapshots and args.scenario not in {
+        "all", "sdk-minimal", "sdk-snapshot", "sdk-max-tokens",
+    }:
+        parser.error(
+            "--update-snapshots requires --scenario sdk-minimal, sdk-snapshot, sdk-max-tokens, or all"
+        )
     if args.exe is not None and not args.exe.is_file():
         parser.error(f"runtime executable does not exist: {args.exe}")
 
@@ -709,6 +852,11 @@ def main() -> None:
         if args.scenario in {"all", "sdk-snapshot"}:
             assert args.exe is not None
             smoke_sdk_snapshot(model.url, args.exe.resolve(), args.update_snapshots)
+        if args.scenario in {"all", "sdk-snapshot", "sdk-max-tokens"}:
+            assert args.exe is not None
+            smoke_sdk_max_tokens_tool_continuation(
+                model.url, args.exe.resolve(), args.update_snapshots,
+            )
         if args.scenario in {"all", "direct"}:
             assert args.exe is not None
             smoke_direct(model.url, args.exe.resolve())
@@ -906,6 +1054,67 @@ def smoke_sdk_snapshot(base_url: str, executable: Path, update_snapshots: bool) 
         files = build_snapshot_files(result, logs, child_ids, root)
         compare_snapshot_files(
             files, update_snapshots, ADVANCED_SNAPSHOT_DIRECTORY, ADVANCED_SNAPSHOT_FILENAMES,
+        )
+
+
+def smoke_sdk_max_tokens_tool_continuation(
+    base_url: str,
+    executable: Path,
+    update_snapshots: bool,
+) -> None:
+    """Pin max-tokens -> steer -> tool -> tool-result reading through Python."""
+    from deepseek_harness import DeepSeekHarness
+
+    first_request = len(MockModelHandler.requests)
+    with tempfile.TemporaryDirectory(prefix="dsh-sdk-max-tokens-tool-") as temporary:
+        root = Path(temporary).resolve()
+        sessions = root / "sessions"
+        cordis = root / "cordis.yml"
+        cordis.write_text(max_tokens_tool_continuation_cordis(sessions), encoding="utf-8")
+        with DeepSeekHarness(
+            provider="deepseek-official",
+            model="smoke-model",
+            cwd=str(root),
+            session_root=str(sessions),
+            cordis=str(cordis),
+            runtime_bin=str(executable),
+            api_key="sk-keyless-smoke",
+            base_url=base_url,
+            request_timeout_seconds=60,
+        ) as harness:
+            result = harness.run(
+                MAX_TOKENS_TOOL_CONTINUATION_PROMPT,
+                session_id=MAX_TOKENS_TOOL_CONTINUATION_SESSION_ID,
+            )
+
+        requests = MockModelHandler.requests[first_request:]
+        if len(requests) != 3:
+            raise AssertionError(
+                f"max-token continuation expected three model requests, received {len(requests)}"
+            )
+        if result.final_response != MAX_TOKENS_TOOL_CONTINUATION_FINAL_TEXT:
+            raise AssertionError(f"unexpected max-token continuation reply: {result.final_response!r}")
+        if result.finish_reason != "max-tokens":
+            raise AssertionError(f"max-token continuation lost its sticky outcome: {result.finish_reason!r}")
+        if sum(event.get("type") == "turn/start" for event in result.events) != 1:
+            raise AssertionError("max-token continuation did not remain inside one turn")
+        if sum(event.get("type") == "step/start" for event in result.events) != 3:
+            raise AssertionError("max-token continuation did not execute exactly three steps")
+
+        logs = read_session_logs(sessions)
+        if set(logs) != {MAX_TOKENS_TOOL_CONTINUATION_SESSION_ID}:
+            raise AssertionError(f"max-token continuation persisted unexpected sessions: {sorted(logs)}")
+        files = build_max_tokens_tool_continuation_snapshot_files(
+            result,
+            logs[MAX_TOKENS_TOOL_CONTINUATION_SESSION_ID],
+            requests,
+            root,
+        )
+        compare_snapshot_files(
+            files,
+            update_snapshots,
+            MAX_TOKENS_TOOL_CONTINUATION_SNAPSHOT_DIRECTORY,
+            MAX_TOKENS_TOOL_CONTINUATION_SNAPSHOT_FILENAMES,
         )
 
 
@@ -1196,6 +1405,91 @@ def build_snapshot_files(
     return files
 
 
+def build_max_tokens_tool_continuation_snapshot_files(
+    result: "RunResult",
+    log: list[dict[str, object]],
+    requests: list[dict[str, object]],
+    cwd: Path,
+) -> dict[str, str]:
+    """Render the Python SDK result, durable log, and model-visible requests."""
+    replacements = [
+        (str(cwd / "sessions"), "{{cwd}}/sessions"),
+        (str(cwd), "{{cwd}}"),
+        (MAX_TOKENS_TOOL_CONTINUATION_SESSION_ID, "{{session}}"),
+    ]
+    result_value = {
+        "session_id": result.session_id,
+        "final_response": result.final_response,
+        "finish_reason": result.finish_reason,
+        "events": result.events,
+        "notifications": [
+            {"method": notification.method, "payload": notification.payload}
+            for notification in result.notifications
+        ],
+        "session_root": result.session_root,
+    }
+    model_visible = [
+        {
+            "tools": sorted(advertised_tool_names(request)),
+            "messages": [
+                max_tokens_tool_continuation_snapshot_message(message, cwd)
+                for message in request.get("messages", [])
+                if isinstance(message, dict)
+            ],
+        }
+        for request in requests
+    ]
+    return {
+        "result.json": json.dumps(
+            normalize_snapshot_value(result_value, replacements),
+            indent=2,
+            ensure_ascii=False,
+        ) + "\n",
+        "session.jsonl": render_jsonl(project_session_snapshot([
+            normalize_snapshot_value(record, replacements) for record in log
+        ])),
+        "model-visible.json": json.dumps(model_visible, indent=2, ensure_ascii=False) + "\n",
+    }
+
+
+def max_tokens_tool_continuation_snapshot_message(
+    message: dict[str, object],
+    cwd: Path,
+) -> dict[str, object]:
+    """Project one stable, behavior-carrying model message for the regression."""
+    role = message.get("role")
+    if role == "system":
+        return {"role": "system", "text": "{{system}}"}
+    if role == "user":
+        return {
+            "role": "user",
+            "text": str(minimal_snapshot_text(message_text(message.get("content")), cwd)),
+        }
+    if role == "assistant":
+        calls = message.get("tool_calls")
+        if isinstance(calls, list):
+            return {
+                "role": "assistant",
+                "toolCalls": [
+                    {
+                        "id": call.get("id"),
+                        "name": (call.get("function") or {}).get("name"),
+                        "arguments": (call.get("function") or {}).get("arguments"),
+                    }
+                    for call in calls
+                    if isinstance(call, dict) and isinstance(call.get("function"), dict)
+                ],
+            }
+        return {"role": "assistant", "text": message_text(message.get("content"))}
+    if role == "tool":
+        return {
+            "role": "tool",
+            "toolCallId": message.get("tool_call_id"),
+            "text": message_text(message.get("content")),
+        }
+    raise AssertionError(f"max-token continuation request has unexpected message role: {message}")
+
+
 def snapshot_workflow_run_id(result: "RunResult") -> str:
     """Return the one workflow run id emitted by the advanced scenario."""
     run_ids: set[str] = set()
@@ -1250,6 +1544,8 @@ def normalize_snapshot_value(
         normalized["createdAt"] = 0
     if "seq" in normalized and "time" in normalized:
         normalized["time"] = 0
+    if "durationMs" in normalized:
+        normalized["durationMs"] = 0
     if isinstance(normalized.get("id"), str) and normalized.get("role") in ("assistant", "user"):
         normalized["id"] = "{{messageId}}"
     scrub_snapshot_header(normalized)

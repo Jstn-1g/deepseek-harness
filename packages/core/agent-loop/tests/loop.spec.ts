@@ -1033,6 +1033,55 @@ describe('agent loop', () => {
     expect(reasons).toEqual([{ kind: 'max-tokens' }])
   })
 
+  it('continues after a tool call when an earlier step made max-tokens sticky', async () => {
+    const adapter = new MockAdapter([
+      maxTokensResponse('first half'),
+      toolCallResponse('c1', 'echo', { text: 'ping' }),
+      textResponse('done'),
+    ])
+    const ctx = await harness(adapter)
+    ctx.tools.register(defineContentToolFixture({
+      name: 'echo',
+      description: 'echo back',
+      parameters: { text: { type: 'string' } },
+      async execute(args) {
+        return [{ type: 'text', text: `echo: ${args.text}` }]
+      },
+    }))
+    const agent = ctx.agentLoop.create(SessionId('sticky-max-tokens-tool'), {
+      provider: 'mock',
+      model: 'mock',
+    })
+
+    let steps = 0
+    ctx.on('session/event', (_session, event) => { if (event.type === 'step/end') steps++ })
+    ctx.on('agent/turn-stopping', ({ agent: subject }) => {
+      if (steps === 1) {
+        subject.steer(createUserMessage({
+          content: [{ type: 'text', text: 'continue after truncation' }],
+          source: { kind: 'plugin', plugin: 'max-tokens-test' },
+        }))
+      }
+    })
+
+    send(agent, 'go')
+    await waitForIdle(ctx, agent)
+
+    expect(adapter.requests).toHaveLength(3)
+    const toolResult = adapter.requests[2]!.messages
+      .flatMap(message => message.content)
+      .find(block => block.type === 'tool-result')
+    expect(toolResult).toMatchObject({
+      toolCallId: 'c1',
+      isError: false,
+      content: [{ type: 'text', text: 'echo: ping' }],
+    })
+    expect(steps).toBe(3)
+    expect(agent.session.events.filter(event => event.type === 'turn/start')).toHaveLength(1)
+    const turnEnd = agent.session.events.findLast(event => event.type === 'turn/end')
+    expect(turnEnd?.type === 'turn/end' && turnEnd.data.reason).toEqual({ kind: 'max-tokens' })
+  })
+
   it('a completed step after no max-tokens keeps the turn completed (max-tokens does not leak across turns)', async () => {
     // Two consecutive turns: turn 1 is cut off (max-tokens), turn 2 is a clean
     // stop. The per-turn reason must be independent — turn 2 ends completed.

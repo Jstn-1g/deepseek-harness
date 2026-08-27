@@ -1,0 +1,13 @@
+# Live TypeScript SDK counterpart for the authored max-token continuation
+# snapshot. Only the real Codex Stop-hook bridge is added to the ordinary
+# runnable JSON-RPC composition for deterministic one-shot steering.
+- id: base
+  name: '@deepseek-ai/cordis-plugin-include'
+  config:
+    path: ./cordis.yml
+    patches:
+      - insert:
+          - id: max-tokens-tool-continuation-fixture
+            name: '@deepseek-ai/dsh-hooks-codex'
+            config:
+              configPath: !!js process.env.DSH_MAX_TOKENS_TOOL_CONTINUATION_HOOKS

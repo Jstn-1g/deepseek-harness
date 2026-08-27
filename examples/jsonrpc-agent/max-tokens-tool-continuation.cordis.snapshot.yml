@@ -1,0 +1,13 @@
+# Keyless TypeScript SDK replay counterpart. The normal replay composition
+# owns the model script; this overlay adds the real Codex Stop-hook bridge for
+# one-shot same-turn steering.
+- id: base
+  name: '@deepseek-ai/cordis-plugin-include'
+  config:
+    path: ./cordis.snapshot.yml
+    patches:
+      - insert:
+          - id: max-tokens-tool-continuation-fixture
+            name: '@deepseek-ai/dsh-hooks-codex'
+            config:
+              configPath: !!js process.env.DSH_MAX_TOKENS_TOOL_CONTINUATION_HOOKS

@@ -1,0 +1,1638 @@
+{
+  "session_id": "{{session}}",
+  "final_response": "Observed tool result: 0 pending, 1 in progress, 0 completed.",
+  "finish_reason": "max-tokens",
+  "events": [
+    {
+      "type": "agent/inbox/spliced",
+      "seq": 0,
+      "time": 0,
+      "data": {
+        "target": "next-turn",
+        "start": 0,
+        "inserted": [
+          {
+            "content": [
+              {
+                "type": "text",
+                "text": "Reach max-tokens, continue in this turn, call todo_write once, and report its result."
+              }
+            ],
+            "source": {
+              "kind": "user"
+            },
+            "role": "user",
+            "id": "{{messageId}}"
+          }
+        ]
+      }
+    },
+    {
+      "type": "turn/start",
+      "seq": 1,
+      "time": 0,
+      "data": {
+        "turn": 1
+      }
+    },
+    {
+      "type": "agent/inbox/spliced",
+      "seq": 2,
+      "time": 0,
+      "data": {
+        "target": "next-turn",
+        "start": 0,
+        "removedCount": 1,
+        "inserted": []
+      }
+    },
+    {
+      "type": "step/start",
+      "seq": 3,
+      "time": 0,
+      "data": {
+        "turn": 1,
+        "step": 1
+      }
+    },
+    {
+      "type": "user/message",
+      "seq": 4,
+      "time": 0,
+      "data": {
+        "content": [
+          {
+            "type": "text",
+            "text": "Reach max-tokens, continue in this turn, call todo_write once, and report its result."
+          }
+        ],
+        "source": {
+          "kind": "user"
+        },
+        "role": "user",
+        "id": "{{messageId}}"
+      },
+      "surfaceOp": "append"
+    },
+    {
+      "type": "session/title",
+      "seq": 5,
+      "time": 0,
+      "data": {
+        "title": "Reach max-tokens, continue in this",
+        "messageSeqs": [
+          4
+        ],
+        "source": {
+          "kind": "fallback"
+        }
+      }
+    },
+    {
+      "type": "request/header",
+      "seq": 6,
+      "time": 0,
+      "data": {
+        "header": {
+          "config": {
+            "provider": "deepseek-official",
+            "model": "smoke-model",
+            "maxTokens": 256000,
+            "reasoningEffort": "high"
+          },
+          "adapterDefaults": {
+            "reasoningEffort": true,
+            "maxTokens": true
+          },
+          "system": "{{system}}",
+          "tools": [
+            "todo_write"
+          ]
+        },
+        "reason": "initial"
+      }
+    },
+    {
+      "type": "request/context",
+      "seq": 7,
+      "time": 0,
+      "data": {
+        "provider": "deepseek-official",
+        "model": "smoke-model",
+        "contextWindow": 1000000
+      }
+    },
+    {
+      "type": "assistant/chunk",
+      "seq": 8,
+      "time": 0,
+      "data": {
+        "turn": 1,
+        "step": 1,
+        "chunk": {
+          "type": "block-start",
+          "index": 0,
+          "blockType": "text"
+        }
+      }
+    },
+    {
+      "type": "assistant/chunk",
+      "seq": 9,
+      "time": 0,
+      "data": {
+        "turn": 1,
+        "step": 1,
+        "chunk": {
+          "type": "text-delta",
+          "index": 0,
+          "text": "The response reached the output limit before the task was complete."
+        }
+      }
+    },
+    {
+      "type": "assistant/chunk",
+      "seq": 10,
+      "time": 0,
+      "data": {
+        "turn": 1,
+        "step": 1,
+        "chunk": {
+          "type": "block-end",
+          "index": 0,
+          "block": {
+            "type": "text",
+            "text": "The response reached the output limit before the task was complete."
+          }
+        }
+      }
+    },
+    {
+      "type": "assistant/chunk",
+      "seq": 11,
+      "time": 0,
+      "data": {
+        "turn": 1,
+        "step": 1,
+        "chunk": {
+          "type": "usage",
+          "usage": {
+            "inputTokens": 3,
+            "outputTokens": 3
+          }
+        }
+      }
+    },
+    {
+      "type": "assistant/chunk",
+      "seq": 12,
+      "time": 0,
+      "data": {
+        "turn": 1,
+        "step": 1,
+        "chunk": {
+          "type": "finish",
+          "reason": {
+            "kind": "max-tokens"
+          }
+        }
+      }
+    },
+    {
+      "type": "assistant/message",
+      "seq": 13,
+      "time": 0,
+      "data": {
+        "turn": 1,
+        "step": 1,
+        "message": {
+          "role": "assistant",
+          "content": [
+            {
+              "type": "text",
+              "text": "The response reached the output limit before the task was complete."
+            }
+          ],
+          "source": {
+            "kind": "model",
+            "provider": "deepseek-official",
+            "model": "smoke-model"
+          },
+          "id": "{{messageId}}"
+        },
+        "usage": {
+          "inputTokens": 3,
+          "outputTokens": 3
+        }
+      },
+      "sourceEventSeqs": [
+        8,
+        9,
+        10,
+        11,
+        12
+      ],
+      "surfaceOp": "append"
+    },
+    {
+      "type": "step/end",
+      "seq": 14,
+      "time": 0,
+      "data": {
+        "turn": 1,
+        "step": 1
+      }
+    },
+    {
+      "type": "hook/invoked",
+      "seq": 15,
+      "time": 0,
+      "data": {
+        "turn": 1,
+        "point": "Stop",
+        "dialect": "codex",
+        "handlerId": "codex:Stop:1"
+      }
+    },
+    {
+      "type": "hook/result",
+      "seq": 16,
+      "time": 0,
+      "data": {
+        "turn": 1,
+        "point": "Stop",
+        "handlerId": "codex:Stop:1",
+        "decision": "block",
+        "exitCode": 2,
+        "stderrSummary": "Continue the same turn, call todo_write once, then read its result.",
+        "durationMs": 0
+      }
+    },
+    {
+      "type": "agent/inbox/spliced",
+      "seq": 17,
+      "time": 0,
+      "data": {
+        "target": "next-step",
+        "start": 0,
+        "inserted": [
+          {
+            "content": [
+              {
+                "type": "text",
+                "text": "Continue the same turn, call todo_write once, then read its result."
+              }
+            ],
+            "source": {
+              "kind": "plugin",
+              "plugin": "hooks-codex"
+            },
+            "role": "user",
+            "id": "{{messageId}}"
+          }
+        ]
+      }
+    },
+    {
+      "type": "agent/inbox/spliced",
+      "seq": 18,
+      "time": 0,
+      "data": {
+        "target": "next-step",
+        "start": 0,
+        "removedCount": 1,
+        "inserted": []
+      }
+    },
+    {
+      "type": "step/start",
+      "seq": 19,
+      "time": 0,
+      "data": {
+        "turn": 1,
+        "step": 2
+      }
+    },
+    {
+      "type": "user/message",
+      "seq": 20,
+      "time": 0,
+      "data": {
+        "content": [
+          {
+            "type": "text",
+            "text": "Continue the same turn, call todo_write once, then read its result."
+          }
+        ],
+        "source": {
+          "kind": "plugin",
+          "plugin": "hooks-codex"
+        },
+        "role": "user",
+        "id": "{{messageId}}"
+      },
+      "surfaceOp": "append"
+    },
+    {
+      "type": "assistant/chunk",
+      "seq": 21,
+      "time": 0,
+      "data": {
+        "turn": 1,
+        "step": 2,
+        "chunk": {
+          "type": "block-start",
+          "index": 0,
+          "blockType": "tool-call"
+        }
+      }
+    },
+    {
+      "type": "assistant/chunk",
+      "seq": 22,
+      "time": 0,
+      "data": {
+        "turn": 1,
+        "step": 2,
+        "chunk": {
+          "type": "tool-call-delta",
+          "index": 0,
+          "id": "max-tokens-tool-continuation-todo",
+          "name": "todo_write",
+          "argumentsDelta": "{\"todos\": [{\"content\": \"verify sticky continuation\", \"status\": \"in_progress\"}]}"
+        }
+      }
+    },
+    {
+      "type": "assistant/chunk",
+      "seq": 23,
+      "time": 0,
+      "data": {
+        "turn": 1,
+        "step": 2,
+        "chunk": {
+          "type": "block-end",
+          "index": 0,
+          "block": {
+            "type": "tool-call",
+            "id": "max-tokens-tool-continuation-todo",
+            "name": "todo_write",
+            "arguments": "{\"todos\": [{\"content\": \"verify sticky continuation\", \"status\": \"in_progress\"}]}"
+          }
+        }
+      }
+    },
+    {
+      "type": "assistant/chunk",
+      "seq": 24,
+      "time": 0,
+      "data": {
+        "turn": 1,
+        "step": 2,
+        "chunk": {
+          "type": "usage",
+          "usage": {
+            "inputTokens": 3,
+            "outputTokens": 3
+          }
+        }
+      }
+    },
+    {
+      "type": "assistant/chunk",
+      "seq": 25,
+      "time": 0,
+      "data": {
+        "turn": 1,
+        "step": 2,
+        "chunk": {
+          "type": "finish",
+          "reason": {
+            "kind": "tool-calls"
+          }
+        }
+      }
+    },
+    {
+      "type": "assistant/message",
+      "seq": 26,
+      "time": 0,
+      "data": {
+        "turn": 1,
+        "step": 2,
+        "message": {
+          "role": "assistant",
+          "content": [
+            {
+              "type": "tool-call",
+              "id": "max-tokens-tool-continuation-todo",
+              "name": "todo_write",
+              "arguments": "{\"todos\": [{\"content\": \"verify sticky continuation\", \"status\": \"in_progress\"}]}"
+            }
+          ],
+          "source": {
+            "kind": "model",
+            "provider": "deepseek-official",
+            "model": "smoke-model"
+          },
+          "id": "{{messageId}}"
+        },
+        "usage": {
+          "inputTokens": 3,
+          "outputTokens": 3
+        }
+      },
+      "sourceEventSeqs": [
+        21,
+        22,
+        23,
+        24,
+        25
+      ],
+      "surfaceOp": "append"
+    },
+    {
+      "type": "tool/call",
+      "seq": 27,
+      "time": 0,
+      "data": {
+        "turn": 1,
+        "step": 2,
+        "callId": "max-tokens-tool-continuation-todo",
+        "name": "todo_write",
+        "arguments": "{\"todos\": [{\"content\": \"verify sticky continuation\", \"status\": \"in_progress\"}]}"
+      }
+    },
+    {
+      "type": "todo/write",
+      "seq": 28,
+      "time": 0,
+      "data": {
+        "todos": [
+          {
+            "content": "verify sticky continuation",
+            "status": "in_progress"
+          }
+        ]
+      }
+    },
+    {
+      "type": "tool/result",
+      "seq": 29,
+      "time": 0,
+      "data": {
+        "turn": 1,
+        "step": 2,
+        "message": {
+          "source": {
+            "kind": "tool",
+            "callId": "max-tokens-tool-continuation-todo"
+          },
+          "content": [
+            {
+              "type": "tool-result",
+              "toolCallId": "max-tokens-tool-continuation-todo",
+              "content": [
+                {
+                  "type": "text",
+                  "text": "Updated todo list: 0 pending, 1 in progress, 0 completed."
+                }
+              ],
+              "isError": false
+            }
+          ],
+          "role": "user",
+          "id": "{{messageId}}"
+        }
+      },
+      "sourceEventSeqs": [
+        27
+      ],
+      "surfaceOp": "append"
+    },
+    {
+      "type": "step/end",
+      "seq": 30,
+      "time": 0,
+      "data": {
+        "turn": 1,
+        "step": 2
+      }
+    },
+    {
+      "type": "step/start",
+      "seq": 31,
+      "time": 0,
+      "data": {
+        "turn": 1,
+        "step": 3
+      }
+    },
+    {
+      "type": "assistant/chunk",
+      "seq": 32,
+      "time": 0,
+      "data": {
+        "turn": 1,
+        "step": 3,
+        "chunk": {
+          "type": "block-start",
+          "index": 0,
+          "blockType": "text"
+        }
+      }
+    },
+    {
+      "type": "assistant/chunk",
+      "seq": 33,
+      "time": 0,
+      "data": {
+        "turn": 1,
+        "step": 3,
+        "chunk": {
+          "type": "text-delta",
+          "index": 0,
+          "text": "Observed tool result: 0 pending, 1 in progress, 0 completed."
+        }
+      }
+    },
+    {
+      "type": "assistant/chunk",
+      "seq": 34,
+      "time": 0,
+      "data": {
+        "turn": 1,
+        "step": 3,
+        "chunk": {
+          "type": "block-end",
+          "index": 0,
+          "block": {
+            "type": "text",
+            "text": "Observed tool result: 0 pending, 1 in progress, 0 completed."
+          }
+        }
+      }
+    },
+    {
+      "type": "assistant/chunk",
+      "seq": 35,
+      "time": 0,
+      "data": {
+        "turn": 1,
+        "step": 3,
+        "chunk": {
+          "type": "usage",
+          "usage": {
+            "inputTokens": 3,
+            "outputTokens": 3
+          }
+        }
+      }
+    },
+    {
+      "type": "assistant/chunk",
+      "seq": 36,
+      "time": 0,
+      "data": {
+        "turn": 1,
+        "step": 3,
+        "chunk": {
+          "type": "finish",
+          "reason": {
+            "kind": "stop"
+          }
+        }
+      }
+    },
+    {
+      "type": "assistant/message",
+      "seq": 37,
+      "time": 0,
+      "data": {
+        "turn": 1,
+        "step": 3,
+        "message": {
+          "role": "assistant",
+          "content": [
+            {
+              "type": "text",
+              "text": "Observed tool result: 0 pending, 1 in progress, 0 completed."
+            }
+          ],
+          "source": {
+            "kind": "model",
+            "provider": "deepseek-official",
+            "model": "smoke-model"
+          },
+          "id": "{{messageId}}"
+        },
+        "usage": {
+          "inputTokens": 3,
+          "outputTokens": 3
+        }
+      },
+      "sourceEventSeqs": [
+        32,
+        33,
+        34,
+        35,
+        36
+      ],
+      "surfaceOp": "append"
+    },
+    {
+      "type": "step/end",
+      "seq": 38,
+      "time": 0,
+      "data": {
+        "turn": 1,
+        "step": 3
+      }
+    },
+    {
+      "type": "hook/invoked",
+      "seq": 39,
+      "time": 0,
+      "data": {
+        "turn": 1,
+        "point": "Stop",
+        "dialect": "codex",
+        "handlerId": "codex:Stop:2"
+      }
+    },
+    {
+      "type": "hook/result",
+      "seq": 40,
+      "time": 0,
+      "data": {
+        "turn": 1,
+        "point": "Stop",
+        "handlerId": "codex:Stop:2",
+        "decision": "pass",
+        "exitCode": 0,
+        "durationMs": 0
+      }
+    },
+    {
+      "type": "turn/end",
+      "seq": 41,
+      "time": 0,
+      "data": {
+        "turn": 1,
+        "reason": {
+          "kind": "max-tokens"
+        }
+      }
+    }
+  ],
+  "notifications": [
+    {
+      "method": "session.event",
+      "payload": {
+        "sessionId": "{{session}}",
+        "event": {
+          "type": "agent/inbox/spliced",
+          "seq": 0,
+          "time": 0,
+          "data": {
+            "target": "next-turn",
+            "start": 0,
+            "inserted": [
+              {
+                "content": [
+                  {
+                    "type": "text",
+                    "text": "Reach max-tokens, continue in this turn, call todo_write once, and report its result."
+                  }
+                ],
+                "source": {
+                  "kind": "user"
+                },
+                "role": "user",
+                "id": "{{messageId}}"
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "method": "session.status",
+      "payload": {
+        "sessionId": "{{session}}",
+        "status": "running"
+      }
+    },
+    {
+      "method": "session.event",
+      "payload": {
+        "sessionId": "{{session}}",
+        "event": {
+          "type": "turn/start",
+          "seq": 1,
+          "time": 0,
+          "data": {
+            "turn": 1
+          }
+        }
+      }
+    },
+    {
+      "method": "session.event",
+      "payload": {
+        "sessionId": "{{session}}",
+        "event": {
+          "type": "agent/inbox/spliced",
+          "seq": 2,
+          "time": 0,
+          "data": {
+            "target": "next-turn",
+            "start": 0,
+            "removedCount": 1,
+            "inserted": []
+          }
+        }
+      }
+    },
+    {
+      "method": "session.event",
+      "payload": {
+        "sessionId": "{{session}}",
+        "event": {
+          "type": "step/start",
+          "seq": 3,
+          "time": 0,
+          "data": {
+            "turn": 1,
+            "step": 1
+          }
+        }
+      }
+    },
+    {
+      "method": "session.event",
+      "payload": {
+        "sessionId": "{{session}}",
+        "event": {
+          "type": "user/message",
+          "seq": 4,
+          "time": 0,
+          "data": {
+            "content": [
+              {
+                "type": "text",
+                "text": "Reach max-tokens, continue in this turn, call todo_write once, and report its result."
+              }
+            ],
+            "source": {
+              "kind": "user"
+            },
+            "role": "user",
+            "id": "{{messageId}}"
+          },
+          "surfaceOp": "append"
+        }
+      }
+    },
+    {
+      "method": "session.event",
+      "payload": {
+        "sessionId": "{{session}}",
+        "event": {
+          "type": "session/title",
+          "seq": 5,
+          "time": 0,
+          "data": {
+            "title": "Reach max-tokens, continue in this",
+            "messageSeqs": [
+              4
+            ],
+            "source": {
+              "kind": "fallback"
+            }
+          }
+        }
+      }
+    },
+    {
+      "method": "session.event",
+      "payload": {
+        "sessionId": "{{session}}",
+        "event": {
+          "type": "request/header",
+          "seq": 6,
+          "time": 0,
+          "data": {
+            "header": {
+              "config": {
+                "provider": "deepseek-official",
+                "model": "smoke-model",
+                "maxTokens": 256000,
+                "reasoningEffort": "high"
+              },
+              "adapterDefaults": {
+                "reasoningEffort": true,
+                "maxTokens": true
+              },
+              "system": "{{system}}",
+              "tools": [
+                "todo_write"
+              ]
+            },
+            "reason": "initial"
+          }
+        }
+      }
+    },
+    {
+      "method": "session.event",
+      "payload": {
+        "sessionId": "{{session}}",
+        "event": {
+          "type": "request/context",
+          "seq": 7,
+          "time": 0,
+          "data": {
+            "provider": "deepseek-official",
+            "model": "smoke-model",
+            "contextWindow": 1000000
+          }
+        }
+      }
+    },
+    {
+      "method": "session.event",
+      "payload": {
+        "sessionId": "{{session}}",
+        "event": {
+          "type": "assistant/chunk",
+          "seq": 8,
+          "time": 0,
+          "data": {
+            "turn": 1,
+            "step": 1,
+            "chunk": {
+              "type": "block-start",
+              "index": 0,
+              "blockType": "text"
+            }
+          }
+        }
+      }
+    },
+    {
+      "method": "session.event",
+      "payload": {
+        "sessionId": "{{session}}",
+        "event": {
+          "type": "assistant/chunk",
+          "seq": 9,
+          "time": 0,
+          "data": {
+            "turn": 1,
+            "step": 1,
+            "chunk": {
+              "type": "text-delta",
+              "index": 0,
+              "text": "The response reached the output limit before the task was complete."
+            }
+          }
+        }
+      }
+    },
+    {
+      "method": "session.event",
+      "payload": {
+        "sessionId": "{{session}}",
+        "event": {
+          "type": "assistant/chunk",
+          "seq": 10,
+          "time": 0,
+          "data": {
+            "turn": 1,
+            "step": 1,
+            "chunk": {
+              "type": "block-end",
+              "index": 0,
+              "block": {
+                "type": "text",
+                "text": "The response reached the output limit before the task was complete."
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "method": "session.event",
+      "payload": {
+        "sessionId": "{{session}}",
+        "event": {
+          "type": "assistant/chunk",
+          "seq": 11,
+          "time": 0,
+          "data": {
+            "turn": 1,
+            "step": 1,
+            "chunk": {
+              "type": "usage",
+              "usage": {
+                "inputTokens": 3,
+                "outputTokens": 3
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "method": "session.event",
+      "payload": {
+        "sessionId": "{{session}}",
+        "event": {
+          "type": "assistant/chunk",
+          "seq": 12,
+          "time": 0,
+          "data": {
+            "turn": 1,
+            "step": 1,
+            "chunk": {
+              "type": "finish",
+              "reason": {
+                "kind": "max-tokens"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "method": "session.event",
+      "payload": {
+        "sessionId": "{{session}}",
+        "event": {
+          "type": "assistant/message",
+          "seq": 13,
+          "time": 0,
+          "data": {
+            "turn": 1,
+            "step": 1,
+            "message": {
+              "role": "assistant",
+              "content": [
+                {
+                  "type": "text",
+                  "text": "The response reached the output limit before the task was complete."
+                }
+              ],
+              "source": {
+                "kind": "model",
+                "provider": "deepseek-official",
+                "model": "smoke-model"
+              },
+              "id": "{{messageId}}"
+            },
+            "usage": {
+              "inputTokens": 3,
+              "outputTokens": 3
+            }
+          },
+          "sourceEventSeqs": [
+            8,
+            9,
+            10,
+            11,
+            12
+          ],
+          "surfaceOp": "append"
+        }
+      }
+    },
+    {
+      "method": "session.event",
+      "payload": {
+        "sessionId": "{{session}}",
+        "event": {
+          "type": "step/end",
+          "seq": 14,
+          "time": 0,
+          "data": {
+            "turn": 1,
+            "step": 1
+          }
+        }
+      }
+    },
+    {
+      "method": "session.event",
+      "payload": {
+        "sessionId": "{{session}}",
+        "event": {
+          "type": "hook/invoked",
+          "seq": 15,
+          "time": 0,
+          "data": {
+            "turn": 1,
+            "point": "Stop",
+            "dialect": "codex",
+            "handlerId": "codex:Stop:1"
+          }
+        }
+      }
+    },
+    {
+      "method": "session.event",
+      "payload": {
+        "sessionId": "{{session}}",
+        "event": {
+          "type": "hook/result",
+          "seq": 16,
+          "time": 0,
+          "data": {
+            "turn": 1,
+            "point": "Stop",
+            "handlerId": "codex:Stop:1",
+            "decision": "block",
+            "exitCode": 2,
+            "stderrSummary": "Continue the same turn, call todo_write once, then read its result.",
+            "durationMs": 0
+          }
+        }
+      }
+    },
+    {
+      "method": "session.event",
+      "payload": {
+        "sessionId": "{{session}}",
+        "event": {
+          "type": "agent/inbox/spliced",
+          "seq": 17,
+          "time": 0,
+          "data": {
+            "target": "next-step",
+            "start": 0,
+            "inserted": [
+              {
+                "content": [
+                  {
+                    "type": "text",
+                    "text": "Continue the same turn, call todo_write once, then read its result."
+                  }
+                ],
+                "source": {
+                  "kind": "plugin",
+                  "plugin": "hooks-codex"
+                },
+                "role": "user",
+                "id": "{{messageId}}"
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "method": "session.event",
+      "payload": {
+        "sessionId": "{{session}}",
+        "event": {
+          "type": "agent/inbox/spliced",
+          "seq": 18,
+          "time": 0,
+          "data": {
+            "target": "next-step",
+            "start": 0,
+            "removedCount": 1,
+            "inserted": []
+          }
+        }
+      }
+    },
+    {
+      "method": "session.event",
+      "payload": {
+        "sessionId": "{{session}}",
+        "event": {
+          "type": "step/start",
+          "seq": 19,
+          "time": 0,
+          "data": {
+            "turn": 1,
+            "step": 2
+          }
+        }
+      }
+    },
+    {
+      "method": "session.event",
+      "payload": {
+        "sessionId": "{{session}}",
+        "event": {
+          "type": "user/message",
+          "seq": 20,
+          "time": 0,
+          "data": {
+            "content": [
+              {
+                "type": "text",
+                "text": "Continue the same turn, call todo_write once, then read its result."
+              }
+            ],
+            "source": {
+              "kind": "plugin",
+              "plugin": "hooks-codex"
+            },
+            "role": "user",
+            "id": "{{messageId}}"
+          },
+          "surfaceOp": "append"
+        }
+      }
+    },
+    {
+      "method": "session.event",
+      "payload": {
+        "sessionId": "{{session}}",
+        "event": {
+          "type": "assistant/chunk",
+          "seq": 21,
+          "time": 0,
+          "data": {
+            "turn": 1,
+            "step": 2,
+            "chunk": {
+              "type": "block-start",
+              "index": 0,
+              "blockType": "tool-call"
+            }
+          }
+        }
+      }
+    },
+    {
+      "method": "session.event",
+      "payload": {
+        "sessionId": "{{session}}",
+        "event": {
+          "type": "assistant/chunk",
+          "seq": 22,
+          "time": 0,
+          "data": {
+            "turn": 1,
+            "step": 2,
+            "chunk": {
+              "type": "tool-call-delta",
+              "index": 0,
+              "id": "max-tokens-tool-continuation-todo",
+              "name": "todo_write",
+              "argumentsDelta": "{\"todos\": [{\"content\": \"verify sticky continuation\", \"status\": \"in_progress\"}]}"
+            }
+          }
+        }
+      }
+    },
+    {
+      "method": "session.event",
+      "payload": {
+        "sessionId": "{{session}}",
+        "event": {
+          "type": "assistant/chunk",
+          "seq": 23,
+          "time": 0,
+          "data": {
+            "turn": 1,
+            "step": 2,
+            "chunk": {
+              "type": "block-end",
+              "index": 0,
+              "block": {
+                "type": "tool-call",
+                "id": "max-tokens-tool-continuation-todo",
+                "name": "todo_write",
+                "arguments": "{\"todos\": [{\"content\": \"verify sticky continuation\", \"status\": \"in_progress\"}]}"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "method": "session.event",
+      "payload": {
+        "sessionId": "{{session}}",
+        "event": {
+          "type": "assistant/chunk",
+          "seq": 24,
+          "time": 0,
+          "data": {
+            "turn": 1,
+            "step": 2,
+            "chunk": {
+              "type": "usage",
+              "usage": {
+                "inputTokens": 3,
+                "outputTokens": 3
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "method": "session.event",
+      "payload": {
+        "sessionId": "{{session}}",
+        "event": {
+          "type": "assistant/chunk",
+          "seq": 25,
+          "time": 0,
+          "data": {
+            "turn": 1,
+            "step": 2,
+            "chunk": {
+              "type": "finish",
+              "reason": {
+                "kind": "tool-calls"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "method": "session.event",
+      "payload": {
+        "sessionId": "{{session}}",
+        "event": {
+          "type": "assistant/message",
+          "seq": 26,
+          "time": 0,
+          "data": {
+            "turn": 1,
+            "step": 2,
+            "message": {
+              "role": "assistant",
+              "content": [
+                {
+                  "type": "tool-call",
+                  "id": "max-tokens-tool-continuation-todo",
+                  "name": "todo_write",
+                  "arguments": "{\"todos\": [{\"content\": \"verify sticky continuation\", \"status\": \"in_progress\"}]}"
+                }
+              ],
+              "source": {
+                "kind": "model",
+                "provider": "deepseek-official",
+                "model": "smoke-model"
+              },
+              "id": "{{messageId}}"
+            },
+            "usage": {
+              "inputTokens": 3,
+              "outputTokens": 3
+            }
+          },
+          "sourceEventSeqs": [
+            21,
+            22,
+            23,
+            24,
+            25
+          ],
+          "surfaceOp": "append"
+        }
+      }
+    },
+    {
+      "method": "session.event",
+      "payload": {
+        "sessionId": "{{session}}",
+        "event": {
+          "type": "tool/call",
+          "seq": 27,
+          "time": 0,
+          "data": {
+            "turn": 1,
+            "step": 2,
+            "callId": "max-tokens-tool-continuation-todo",
+            "name": "todo_write",
+            "arguments": "{\"todos\": [{\"content\": \"verify sticky continuation\", \"status\": \"in_progress\"}]}"
+          }
+        }
+      }
+    },
+    {
+      "method": "session.event",
+      "payload": {
+        "sessionId": "{{session}}",
+        "event": {
+          "type": "todo/write",
+          "seq": 28,
+          "time": 0,
+          "data": {
+            "todos": [
+              {
+                "content": "verify sticky continuation",
+                "status": "in_progress"
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "method": "session.event",
+      "payload": {
+        "sessionId": "{{session}}",
+        "event": {
+          "type": "tool/result",
+          "seq": 29,
+          "time": 0,
+          "data": {
+            "turn": 1,
+            "step": 2,
+            "message": {
+              "source": {
+                "kind": "tool",
+                "callId": "max-tokens-tool-continuation-todo"
+              },
+              "content": [
+                {
+                  "type": "tool-result",
+                  "toolCallId": "max-tokens-tool-continuation-todo",
+                  "content": [
+                    {
+                      "type": "text",
+                      "text": "Updated todo list: 0 pending, 1 in progress, 0 completed."
+                    }
+                  ],
+                  "isError": false
+                }
+              ],
+              "role": "user",
+              "id": "{{messageId}}"
+            }
+          },
+          "sourceEventSeqs": [
+            27
+          ],
+          "surfaceOp": "append"
+        }
+      }
+    },
+    {
+      "method": "session.event",
+      "payload": {
+        "sessionId": "{{session}}",
+        "event": {
+          "type": "step/end",
+          "seq": 30,
+          "time": 0,
+          "data": {
+            "turn": 1,
+            "step": 2
+          }
+        }
+      }
+    },
+    {
+      "method": "session.event",
+      "payload": {
+        "sessionId": "{{session}}",
+        "event": {
+          "type": "step/start",
+          "seq": 31,
+          "time": 0,
+          "data": {
+            "turn": 1,
+            "step": 3
+          }
+        }
+      }
+    },
+    {
+      "method": "session.event",
+      "payload": {
+        "sessionId": "{{session}}",
+        "event": {
+          "type": "assistant/chunk",
+          "seq": 32,
+          "time": 0,
+          "data": {
+            "turn": 1,
+            "step": 3,
+            "chunk": {
+              "type": "block-start",
+              "index": 0,
+              "blockType": "text"
+            }
+          }
+        }
+      }
+    },
+    {
+      "method": "session.event",
+      "payload": {
+        "sessionId": "{{session}}",
+        "event": {
+          "type": "assistant/chunk",
+          "seq": 33,
+          "time": 0,
+          "data": {
+            "turn": 1,
+            "step": 3,
+            "chunk": {
+              "type": "text-delta",
+              "index": 0,
+              "text": "Observed tool result: 0 pending, 1 in progress, 0 completed."
+            }
+          }
+        }
+      }
+    },
+    {
+      "method": "session.event",
+      "payload": {
+        "sessionId": "{{session}}",
+        "event": {
+          "type": "assistant/chunk",
+          "seq": 34,
+          "time": 0,
+          "data": {
+            "turn": 1,
+            "step": 3,
+            "chunk": {
+              "type": "block-end",
+              "index": 0,
+              "block": {
+                "type": "text",
+                "text": "Observed tool result: 0 pending, 1 in progress, 0 completed."
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "method": "session.event",
+      "payload": {
+        "sessionId": "{{session}}",
+        "event": {
+          "type": "assistant/chunk",
+          "seq": 35,
+          "time": 0,
+          "data": {
+            "turn": 1,
+            "step": 3,
+            "chunk": {
+              "type": "usage",
+              "usage": {
+                "inputTokens": 3,
+                "outputTokens": 3
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "method": "session.event",
+      "payload": {
+        "sessionId": "{{session}}",
+        "event": {
+          "type": "assistant/chunk",
+          "seq": 36,
+          "time": 0,
+          "data": {
+            "turn": 1,
+            "step": 3,
+            "chunk": {
+              "type": "finish",
+              "reason": {
+                "kind": "stop"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "method": "session.event",
+      "payload": {
+        "sessionId": "{{session}}",
+        "event": {
+          "type": "assistant/message",
+          "seq": 37,
+          "time": 0,
+          "data": {
+            "turn": 1,
+            "step": 3,
+            "message": {
+              "role": "assistant",
+              "content": [
+                {
+                  "type": "text",
+                  "text": "Observed tool result: 0 pending, 1 in progress, 0 completed."
+                }
+              ],
+              "source": {
+                "kind": "model",
+                "provider": "deepseek-official",
+                "model": "smoke-model"
+              },
+              "id": "{{messageId}}"
+            },
+            "usage": {
+              "inputTokens": 3,
+              "outputTokens": 3
+            }
+          },
+          "sourceEventSeqs": [
+            32,
+            33,
+            34,
+            35,
+            36
+          ],
+          "surfaceOp": "append"
+        }
+      }
+    },
+    {
+      "method": "session.event",
+      "payload": {
+        "sessionId": "{{session}}",
+        "event": {
+          "type": "step/end",
+          "seq": 38,
+          "time": 0,
+          "data": {
+            "turn": 1,
+            "step": 3
+          }
+        }
+      }
+    },
+    {
+      "method": "session.event",
+      "payload": {
+        "sessionId": "{{session}}",
+        "event": {
+          "type": "hook/invoked",
+          "seq": 39,
+          "time": 0,
+          "data": {
+            "turn": 1,
+            "point": "Stop",
+            "dialect": "codex",
+            "handlerId": "codex:Stop:2"
+          }
+        }
+      }
+    },
+    {
+      "method": "session.event",
+      "payload": {
+        "sessionId": "{{session}}",
+        "event": {
+          "type": "hook/result",
+          "seq": 40,
+          "time": 0,
+          "data": {
+            "turn": 1,
+            "point": "Stop",
+            "handlerId": "codex:Stop:2",
+            "decision": "pass",
+            "exitCode": 0,
+            "durationMs": 0
+          }
+        }
+      }
+    },
+    {
+      "method": "session.event",
+      "payload": {
+        "sessionId": "{{session}}",
+        "event": {
+          "type": "turn/end",
+          "seq": 41,
+          "time": 0,
+          "data": {
+            "turn": 1,
+            "reason": {
+              "kind": "max-tokens"
+            }
+          }
+        }
+      }
+    },
+    {
+      "method": "session.status",
+      "payload": {
+        "sessionId": "{{session}}",
+        "status": "idle"
+      }
+    }
+  ],
+  "session_root": "{{cwd}}/sessions"
+}

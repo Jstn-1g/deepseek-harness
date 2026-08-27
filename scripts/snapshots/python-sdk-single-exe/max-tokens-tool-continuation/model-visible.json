@@ -1,0 +1,78 @@
+[
+  {
+    "tools": [
+      "todo_write"
+    ],
+    "messages": [
+      {
+        "role": "system",
+        "text": "{{system}}"
+      },
+      {
+        "role": "user",
+        "text": "Reach max-tokens, continue in this turn, call todo_write once, and report its result."
+      }
+    ]
+  },
+  {
+    "tools": [
+      "todo_write"
+    ],
+    "messages": [
+      {
+        "role": "system",
+        "text": "{{system}}"
+      },
+      {
+        "role": "user",
+        "text": "Reach max-tokens, continue in this turn, call todo_write once, and report its result."
+      },
+      {
+        "role": "assistant",
+        "text": "The response reached the output limit before the task was complete."
+      },
+      {
+        "role": "user",
+        "text": "Continue the same turn, call todo_write once, then read its result."
+      }
+    ]
+  },
+  {
+    "tools": [
+      "todo_write"
+    ],
+    "messages": [
+      {
+        "role": "system",
+        "text": "{{system}}"
+      },
+      {
+        "role": "user",
+        "text": "Reach max-tokens, continue in this turn, call todo_write once, and report its result."
+      },
+      {
+        "role": "assistant",
+        "text": "The response reached the output limit before the task was complete."
+      },
+      {
+        "role": "user",
+        "text": "Continue the same turn, call todo_write once, then read its result."
+      },
+      {
+        "role": "assistant",
+        "toolCalls": [
+          {
+            "id": "max-tokens-tool-continuation-todo",
+            "name": "todo_write",
+            "arguments": "{\"todos\": [{\"content\": \"verify sticky continuation\", \"status\": \"in_progress\"}]}"
+          }
+        ]
+      },
+      {
+        "role": "tool",
+        "toolCallId": "max-tokens-tool-continuation-todo",
+        "text": "Updated todo list: 0 pending, 1 in progress, 0 completed."
+      }
+    ]
+  }
+]

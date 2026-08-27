@@ -1,0 +1,14 @@
+{
+  "hooks": {
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "if [ -e .dsh-max-tokens-tool-continuation ]; then exit 0; fi; : > .dsh-max-tokens-tool-continuation; printf '%s\\n' 'Continue the same turn, call todo_write once, then read its result.' >&2; exit 2"
+          }
+        ]
+      }
+    ]
+  }
+}

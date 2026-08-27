@@ -85,6 +85,12 @@ const PRODUCT_SUBAGENT_RESULT_DIAGNOSTIC_CONFIG = fileURLToPath(
   new URL('../subagent-result-diagnostic.cordis.yml', import.meta.url),
 )
 const FS_DIFF_BOUND_CONFIG = fileURLToPath(new URL('./fs-diff-bound.cordis.yml', import.meta.url))
+const MAX_TOKENS_TOOL_CONTINUATION_CONFIG = fileURLToPath(
+  new URL('../max-tokens-tool-continuation.cordis.yml', import.meta.url),
+)
+const MAX_TOKENS_TOOL_CONTINUATION_HOOKS = fileURLToPath(
+  new URL('./fixtures/max-tokens-tool-continuation.codex-hooks.json', import.meta.url),
+)
 const SNAPSHOTS_DIR = join(dirname(fileURLToPath(import.meta.url)), 'snapshots')
 const PACKED_CHUNKS_SOURCE = 'hook-cc-pretool-deny'
 
@@ -421,6 +427,17 @@ const SCENARIOS: Scenario[] = [
   // call AND pruning its per-block replay entry in the same decision, and turn 2
   // proves the session continues past the truncated step.
   { name: 'max-tokens-continue', hasModelTurn: true, recorded: false },
+  // Authored keyless replay of the exact sticky-outcome regression. Step 1
+  // reaches max-tokens, the overlay steers once at turn-stopping, step 2 calls
+  // the real todo tool, and step 3 must run without inbox input so the model
+  // can read the durable tool result. The turn still ends max-tokens.
+  {
+    name: 'max-tokens-tool-continuation',
+    hasModelTurn: true,
+    recorded: false,
+    configPath: MAX_TOKENS_TOOL_CONTINUATION_CONFIG,
+    env: { DSH_MAX_TOKENS_TOOL_CONTINUATION_HOOKS: MAX_TOKENS_TOOL_CONTINUATION_HOOKS },
+  },
   // Keyless, authored (like error-finish/cancel): deterministically forcing a
   // LIVE model to repeat one call three times is not a stable recording, so
   // the fixture scripts five identical todo_write calls and pins BOTH reminder

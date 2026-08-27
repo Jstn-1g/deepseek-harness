@@ -1,0 +1,14 @@
+# Live composition counterpart for the authored max-token continuation
+# snapshot. A real Codex Stop hook supplies deterministic one-shot same-turn
+# steering; the app, loop, tool registry, todo tool, persistence, and provider
+# remain real.
+- id: base
+  name: '@deepseek-ai/cordis-plugin-include'
+  config:
+    path: ./cordis.yml
+    patches:
+      - insert:
+          - id: max-tokens-tool-continuation-fixture
+            name: '@deepseek-ai/dsh-hooks-codex'
+            config:
+              configPath: !!js process.env.DSH_MAX_TOKENS_TOOL_CONTINUATION_HOOKS

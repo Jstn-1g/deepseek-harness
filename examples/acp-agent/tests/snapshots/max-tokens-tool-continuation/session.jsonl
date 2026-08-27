@@ -1,0 +1,44 @@
+{"type":"session","version":0,"id":"{{sessionId}}","createdAt":0,"cwd":"{{cwd}}","delegationDepth":0}
+{"type":"agent/inbox/spliced","data":{"target":"next-turn","start":0,"inserted":[{"content":[{"type":"text","text":"Reach max-tokens, continue in this turn, call todo_write once, and report its result."}],"source":{"kind":"user"},"role":"user","id":"eb8172f6-a50d-4d06-afa2-27eb2e4ce30c"}]}}
+{"type":"turn/start","data":{"turn":1}}
+{"type":"agent/inbox/spliced","data":{"target":"next-turn","start":0,"removedCount":1,"inserted":[]}}
+{"type":"step/start","data":{"turn":1,"step":1}}
+{"type":"user/message","data":{"content":[{"type":"text","text":"Reach max-tokens, continue in this turn, call todo_write once, and report its result."}],"source":{"kind":"user"},"role":"user","id":"eb8172f6-a50d-4d06-afa2-27eb2e4ce30c"},"surfaceOp":"append"}
+{"type":"user/message","data":{"content":[{"type":"text","text":"Current runtime context. This snapshot supersedes earlier runtime-context snapshots.\n\nCurrent DSH file policy: danger-full-access. The DSH file sandbox does not restrict file modifications by available operations.\n\nApproval prompts are disabled in this session: actions that require approval are rejected automatically — do not request sandbox escalation (do not set `sandbox_permissions`)."}],"source":{"kind":"plugin","plugin":"@deepseek-ai/dsh-system-prompt","form":"snapshot","sections":[{"name":"sandbox:policy","text":"Current DSH file policy: danger-full-access. The DSH file sandbox does not restrict file modifications by available operations."},{"name":"approval:policy","text":"Approval prompts are disabled in this session: actions that require approval are rejected automatically — do not request sandbox escalation (do not set `sandbox_permissions`)."}]},"role":"user","id":"f6d87132-1222-4eab-93b8-d3cc7f8b8c83"},"surfaceOp":"append"}
+{"type":"session/title","data":{"title":"Reach max-tokens, continue in this","messageSeqs":[4],"source":{"kind":"fallback"}}}
+{"type":"request/header","data":{"header":{"config":{"provider":"deepseek-official","model":"deepseek-v4-flash"},"system":"{{system}}","tools":"{{tools}}"},"reason":"initial"}}
+{"type":"request/context","data":{"provider":"deepseek-official","model":"deepseek-v4-flash"}}
+{"type":"assistant/chunk","data":{"turn":1,"step":1,"chunk":{"type":"block-start","index":0,"blockType":"text"}}}
+{"type":"assistant/chunk","data":{"turn":1,"step":1,"chunk":{"type":"text-delta","index":0,"text":"The response reached the output limit before the task was complete."}}}
+{"type":"assistant/chunk","data":{"turn":1,"step":1,"chunk":{"type":"block-end","index":0,"block":{"type":"text","text":"The response reached the output limit before the task was complete."}}}}
+{"type":"assistant/chunk","data":{"turn":1,"step":1,"chunk":{"type":"usage","usage":{"inputTokens":10,"outputTokens":10}}}}
+{"type":"assistant/chunk","data":{"turn":1,"step":1,"chunk":{"type":"finish","reason":{"kind":"max-tokens"}}}}
+{"type":"assistant/message","data":{"turn":1,"step":1,"message":{"role":"assistant","content":[{"type":"text","text":"The response reached the output limit before the task was complete."}],"source":{"kind":"model","provider":"deepseek-official","model":"deepseek-v4-flash"},"id":"54be6141-ebed-4056-94e8-300e0e7d88d3"},"usage":{"inputTokens":10,"outputTokens":10}},"sourceEventSeqs":[9,10,11,12,13],"surfaceOp":"append"}
+{"type":"step/end","data":{"turn":1,"step":1}}
+{"type":"hook/invoked","data":{"turn":1,"point":"Stop","dialect":"codex","handlerId":"codex:Stop:1"}}
+{"type":"hook/result","data":{"turn":1,"point":"Stop","handlerId":"codex:Stop:1","decision":"block","exitCode":2,"stderrSummary":"Continue the same turn, call todo_write once, then read its result.","durationMs":314.09609999999884}}
+{"type":"agent/inbox/spliced","data":{"target":"next-step","start":0,"inserted":[{"content":[{"type":"text","text":"Continue the same turn, call todo_write once, then read its result."}],"source":{"kind":"plugin","plugin":"hooks-codex"},"role":"user","id":"fd6b6278-08b5-412b-8bb7-8079cc3754b5"}]}}
+{"type":"agent/inbox/spliced","data":{"target":"next-step","start":0,"removedCount":1,"inserted":[]}}
+{"type":"step/start","data":{"turn":1,"step":2}}
+{"type":"user/message","data":{"content":[{"type":"text","text":"Continue the same turn, call todo_write once, then read its result."}],"source":{"kind":"plugin","plugin":"hooks-codex"},"role":"user","id":"fd6b6278-08b5-412b-8bb7-8079cc3754b5"},"surfaceOp":"append"}
+{"type":"assistant/chunk","data":{"turn":1,"step":2,"chunk":{"type":"block-start","index":0,"blockType":"tool-call"}}}
+{"type":"assistant/chunk","data":{"turn":1,"step":2,"chunk":{"type":"tool-call-delta","index":0,"id":"sticky-todo","name":"todo_write","argumentsDelta":"{\"todos\":[{\"content\":\"verify sticky continuation\",\"status\":\"in_progress\"}]}"}}}
+{"type":"assistant/chunk","data":{"turn":1,"step":2,"chunk":{"type":"block-end","index":0,"block":{"type":"tool-call","id":"sticky-todo","name":"todo_write","arguments":"{\"todos\":[{\"content\":\"verify sticky continuation\",\"status\":\"in_progress\"}]}"}}}}
+{"type":"assistant/chunk","data":{"turn":1,"step":2,"chunk":{"type":"usage","usage":{"inputTokens":20,"outputTokens":10}}}}
+{"type":"assistant/chunk","data":{"turn":1,"step":2,"chunk":{"type":"finish","reason":{"kind":"tool-calls"}}}}
+{"type":"assistant/message","data":{"turn":1,"step":2,"message":{"role":"assistant","content":[{"type":"tool-call","id":"sticky-todo","name":"todo_write","arguments":"{\"todos\":[{\"content\":\"verify sticky continuation\",\"status\":\"in_progress\"}]}"}],"source":{"kind":"model","provider":"deepseek-official","model":"deepseek-v4-flash"},"id":"1e6999f7-2482-4871-9d4b-5c4d9874d7cf"},"usage":{"inputTokens":20,"outputTokens":10}},"sourceEventSeqs":[22,23,24,25,26],"surfaceOp":"append"}
+{"type":"tool/call","data":{"turn":1,"step":2,"callId":"sticky-todo","name":"todo_write","arguments":"{\"todos\":[{\"content\":\"verify sticky continuation\",\"status\":\"in_progress\"}]}"}}
+{"type":"todo/write","data":{"todos":[{"content":"verify sticky continuation","status":"in_progress"}]}}
+{"type":"tool/result","data":{"turn":1,"step":2,"message":{"source":{"kind":"tool","callId":"sticky-todo"},"content":[{"type":"tool-result","toolCallId":"sticky-todo","content":[{"type":"text","text":"Updated todo list: 0 pending, 1 in progress, 0 completed."}],"isError":false}],"role":"user","id":"32a4006d-8dcb-4e64-860f-a95a12c09e90"}},"sourceEventSeqs":[28],"surfaceOp":"append"}
+{"type":"step/end","data":{"turn":1,"step":2}}
+{"type":"step/start","data":{"turn":1,"step":3}}
+{"type":"assistant/chunk","data":{"turn":1,"step":3,"chunk":{"type":"block-start","index":0,"blockType":"text"}}}
+{"type":"assistant/chunk","data":{"turn":1,"step":3,"chunk":{"type":"text-delta","index":0,"text":"Observed tool result: 0 pending, 1 in progress, 0 completed."}}}
+{"type":"assistant/chunk","data":{"turn":1,"step":3,"chunk":{"type":"block-end","index":0,"block":{"type":"text","text":"Observed tool result: 0 pending, 1 in progress, 0 completed."}}}}
+{"type":"assistant/chunk","data":{"turn":1,"step":3,"chunk":{"type":"usage","usage":{"inputTokens":30,"outputTokens":10}}}}
+{"type":"assistant/chunk","data":{"turn":1,"step":3,"chunk":{"type":"finish","reason":{"kind":"stop"}}}}
+{"type":"assistant/message","data":{"turn":1,"step":3,"message":{"role":"assistant","content":[{"type":"text","text":"Observed tool result: 0 pending, 1 in progress, 0 completed."}],"source":{"kind":"model","provider":"deepseek-official","model":"deepseek-v4-flash"},"id":"9cfe15d7-6ef8-4852-bab2-554ca64bebab"},"usage":{"inputTokens":30,"outputTokens":10}},"sourceEventSeqs":[33,34,35,36,37],"surfaceOp":"append"}
+{"type":"step/end","data":{"turn":1,"step":3}}
+{"type":"hook/invoked","data":{"turn":1,"point":"Stop","dialect":"codex","handlerId":"codex:Stop:2"}}
+{"type":"hook/result","data":{"turn":1,"point":"Stop","handlerId":"codex:Stop:2","decision":"pass","exitCode":0,"durationMs":115.9210000000021}}
+{"type":"turn/end","data":{"turn":1,"reason":{"kind":"max-tokens"}}}

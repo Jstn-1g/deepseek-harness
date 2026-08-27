@@ -1,0 +1,7 @@
+{
+  "steps": [
+    { "op": "initialize" },
+    { "op": "newSession" },
+    { "op": "prompt", "text": "Reach max-tokens, continue in this turn, call todo_write once, and report its result." }
+  ]
+}

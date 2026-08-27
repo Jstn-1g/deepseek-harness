@@ -1,0 +1,13 @@
+# Keyless replay counterpart for max-tokens-tool-continuation.cordis.yml. The
+# base replay composition scripts only the external LLM while the real Codex
+# Stop-hook bridge forces the otherwise race-sensitive one-shot boundary.
+- id: base
+  name: '@deepseek-ai/cordis-plugin-include'
+  config:
+    path: ./cordis.snapshot.yml
+    patches:
+      - insert:
+          - id: max-tokens-tool-continuation-fixture
+            name: '@deepseek-ai/dsh-hooks-codex'
+            config:
+              configPath: !!js process.env.DSH_MAX_TOKENS_TOOL_CONTINUATION_HOOKS

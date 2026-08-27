@@ -37,6 +37,17 @@ const liveConfig = join(testsDir, '..', 'cordis.yml')
 const replayConfig = join(testsDir, '..', 'cordis.snapshot.yml')
 const minimalLiveConfig = join(testsDir, '..', 'minimal.cordis.yml')
 const minimalReplayConfig = join(testsDir, '..', 'minimal.snapshot.cordis.yml')
+const maxTokensToolContinuationLiveConfig = join(testsDir, '..', 'max-tokens-tool-continuation.cordis.yml')
+const maxTokensToolContinuationReplayConfig = join(testsDir, '..', 'max-tokens-tool-continuation.cordis.snapshot.yml')
+const maxTokensToolContinuationHooks = join(
+  testsDir,
+  '..',
+  '..',
+  'acp-agent',
+  'tests',
+  'fixtures',
+  'max-tokens-tool-continuation.codex-hooks.json',
+)
 const runtimeBin = fileURLToPath(new URL('../../../packages/examples/jsonrpc-demo/src/bin.ts', import.meta.url))
 const repoTsconfig = fileURLToPath(new URL('../../../tsconfig.json', import.meta.url))
 
@@ -114,6 +125,17 @@ const SCENARIOS: SdkScenario[] = [
     expectedSystem: MINIMAL_SYSTEM_PROMPT,
     expectedToolDescriptions: { bash: MINIMAL_BASH_DESCRIPTION },
     runtimeContext: false,
+  },
+  {
+    name: 'max-tokens-tool-continuation',
+    prompt: 'Reach max-tokens, continue in this turn, call todo_write once, and report its result.',
+    sessionId: 'sdk-snapshot-max-tokens-tool-continuation',
+    children: 0,
+    configs: {
+      live: maxTokensToolContinuationLiveConfig,
+      replay: maxTokensToolContinuationReplayConfig,
+    },
+    environment: { DSH_MAX_TOKENS_TOOL_CONTINUATION_HOOKS: maxTokensToolContinuationHooks },
   },
 ]
 
