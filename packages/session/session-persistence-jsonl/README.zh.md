@@ -35,7 +35,7 @@ JSONL 持久会话存储后端：`SessionPersistence` 的一个具体实现（`d
 
 默认产物是独立 [Zstandard frame](../../../.agents/notes/implemented/architecture/2026-07-19-zstandard-jsonl-session-logs.zh.md) 的标准拼接：一个仅包含 header 行的带 checksum frame，后跟每个持久 append 批次一个带 checksum frame。后端使用 Node 内置 Zstandard API 和默认压缩级别，不提供级别开关。列表只读取并验证 header frame。`compression: 'none'` 在原始表示中保留相同逻辑行。
 
-一个根只属于一种编码。启动发现和定向查找会拒绝相反 suffix，错误会命名不兼容产物，并指示调用方选择匹配 mode 或独立根。平铺 `<project>/<id>.jsonl*` 产物也会被拒绝，而不是忽略。不提供迁移、混合根回退或双写。
+一个根只属于一种编码。仅有相反 suffix 的产物仍属于根级编码不匹配，会以命名该不兼容产物的错误拒绝。如果一个会话目录同时包含两种 suffix，枚举会告警一次并只跳过这个语义不明确的会话，使其他无关的有效会话继续可用。如果存在双重编码目录但没有有效的仅配置编码会话可供枚举，枚举仍会拒绝，避免把非空根呈现为空；如果某个健康产物的 id 也出现在双重编码目录中，枚举同样会拒绝，避免公布定向查找无法加载的 id。对双产物会话的定向查找和实体化仍保持 fail-closed。后端绝不选择、删除、合并或迁移其中任一副本：恢复前应停止所有 writer，并把不匹配已配置编码的产物移到根目录之外。平铺 `<project>/<id>.jsonl*` 产物也会被拒绝，而不是忽略。不提供混合根回退或双写。
 
 ## 持久性与崩溃语义
 

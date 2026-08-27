@@ -10,7 +10,7 @@ import { Context } from '@deepseek-ai/cordis'
 import z from '@deepseek-ai/schemastery'
 import { readdirSync } from 'node:fs'
 import { open, mkdir, readFile, readdir, realpath, link, rm, stat, truncate } from 'node:fs/promises'
-import { dirname, join, resolve } from 'node:path'
+import { basename, dirname, join, resolve } from 'node:path'
 import { performance } from 'node:perf_hooks'
 import { scheduler } from 'node:timers/promises'
 import { randomBytes } from 'node:crypto'
@@ -42,6 +42,11 @@ const DEFAULT_COMPRESSION: JsonlCompression = 'zstd'
  * remains an indivisible synchronous decode.
  */
 const ZSTD_DECODE_YIELD_INTERVAL_MS = 500
+
+/** Fold the ASCII-only encoded id alphabet without changing arbitrary Unicode directory names. */
+function foldEncodedSegmentCase(segment: string): string {
+  return segment.replace(/[A-Z]/g, letter => letter.toLowerCase())
+}
 
 /** Assert that the independently decodable first frame contains only the header record. */
 function assertZstdHeaderFrame(plaintext: Buffer): void {
@@ -144,6 +149,7 @@ export class JsonlSessionPersistence extends SessionPersistence implements Persi
   private compression: JsonlCompression
   private coordinator: PersistenceCoordinator<JsonlTornMarker>
   private rootEncodingCheck: Promise<void> | undefined
+  private warnedDualEncodingDirs = new Set<string>()
 
   constructor(ctx: Context, public config: Config) {
     super(ctx)
@@ -475,6 +481,8 @@ export class JsonlSessionPersistence extends SessionPersistence implements Persi
     signal?.throwIfAborted()
     const artifacts: Array<{ header: SessionHeader; path: string }> = []
     const ids = new Set<SessionId>()
+    const dualEncodingDirs: string[] = []
+    const dualEncodingDirsBySegment = new Map<string, string[]>()
     for (const project of await this.listProjectDirs(signal)) {
       signal?.throwIfAborted()
       for (const dir of await this.listSessionDirs(project, signal)) {
@@ -482,10 +490,19 @@ export class JsonlSessionPersistence extends SessionPersistence implements Persi
         const opposite = join(dir, `session${logSuffix(this.oppositeCompression())}`)
         const oppositeExists = await this.exists(opposite)
         signal?.throwIfAborted()
-        if (oppositeExists) throw this.encodingMismatch(opposite)
         const path = join(dir, `session${logSuffix(this.compression)}`)
         const pathExists = await this.exists(path)
         signal?.throwIfAborted()
+        if (oppositeExists) {
+          if (!pathExists) throw this.encodingMismatch(opposite)
+          this.warnDualEncoding(dir, path, opposite)
+          dualEncodingDirs.push(dir)
+          const segment = foldEncodedSegmentCase(basename(dir))
+          const indexed = dualEncodingDirsBySegment.get(segment)
+          if (indexed === undefined) dualEncodingDirsBySegment.set(segment, [dir])
+          else indexed.push(dir)
+          continue
+        }
         if (!pathExists) continue
         // Read only headers so listing scales with session count, not log size.
         const first = this.compression === 'zstd'
@@ -502,6 +519,23 @@ export class JsonlSessionPersistence extends SessionPersistence implements Persi
         }
         ids.add(meta.id)
         artifacts.push({ header: meta, path })
+      }
+    }
+    signal?.throwIfAborted()
+    if (dualEncodingDirs.length > 0 && artifacts.length === 0) {
+      throw this.noHealthySessionsWithDualEncoding(dualEncodingDirs)
+    }
+    for (const artifact of artifacts) {
+      const encoded = encodeSegment(artifact.header.id)
+      const candidates = dualEncodingDirsBySegment.get(foldEncodedSegmentCase(encoded)) ?? []
+      for (const dualDir of candidates) {
+        const candidate = join(dirname(dualDir), encoded)
+        if (candidate === dualDir || await this.sameFile(candidate, dualDir, signal)) {
+          throw new Error(
+            `ambiguous JSONL session id "${artifact.header.id}" appears in both a healthy and `
+            + 'dual-encoded project directory',
+          )
+        }
       }
     }
     signal?.throwIfAborted()
@@ -882,9 +916,33 @@ export class JsonlSessionPersistence extends SessionPersistence implements Persi
     for (const project of await this.listProjectDirs()) {
       for (const dir of await this.listSessionDirs(project)) {
         const incompatible = join(dir, `session${logSuffix(this.oppositeCompression())}`)
-        if (await this.exists(incompatible)) throw this.encodingMismatch(incompatible)
+        if (!await this.exists(incompatible)) continue
+        const configured = join(dir, `session${logSuffix(this.compression)}`)
+        if (!await this.exists(configured)) throw this.encodingMismatch(incompatible)
+        this.warnDualEncoding(dir, configured, incompatible)
       }
     }
+  }
+
+  /** Report one damaged directory once while keeping unrelated sessions enumerable. */
+  private warnDualEncoding(dir: string, configured: string, incompatible: string): void {
+    if (this.warnedDualEncodingDirs.has(dir)) return
+    this.warnedDualEncodingDirs.add(dir)
+    this.ctx.logger.warn(
+      `${this.name}: skipping session directory ${JSON.stringify(dir)} because it contains both `
+      + `${JSON.stringify(configured)} and ${JSON.stringify(incompatible)}; stop all writers and move `
+      + `the artifact that does not match compression ${JSON.stringify(this.compression)} outside the root`,
+    )
+  }
+
+  private noHealthySessionsWithDualEncoding(dirs: readonly string[]): Error {
+    const noun = dirs.length === 1 ? 'directory contains' : 'directories contain'
+    return new Error(
+      `${this.name}: refusing to treat a non-empty persistence root as empty: ${dirs.length} session ${noun} `
+      + 'both physical encodings and no valid configured-only session remains enumerable '
+      + `(first: ${JSON.stringify(dirs[0])}); stop all writers and move the artifact that does not match `
+      + `compression ${JSON.stringify(this.compression)} outside the root`,
+    )
   }
 
   private async rejectLegacyFlatArtifact(

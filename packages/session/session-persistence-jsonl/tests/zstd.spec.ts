@@ -696,6 +696,121 @@ describe('JsonlSessionPersistence: default Zstandard encoding', () => {
 })
 
 describe('JsonlSessionPersistence: encoding selection', () => {
+  it.each(['zstd', 'none'] as const)(
+    'isolates one dual-encoded session while preserving healthy %s listings',
+    async (compression) => {
+      const root = await freshRoot(`dsh-jsonl-dual-${compression}-`)
+      const ctx = await mount(root, compression)
+      const healthy = meta(`healthy-${compression}`, '/work')
+      const doubled = meta(`doubled-${compression}`, '/work')
+      for (const header of [healthy, doubled]) {
+        await ctx.sessionPersistence.create(header)
+        await ctx.sessionPersistence.append(header.id, oneTurnLog())
+      }
+
+      const opposite = compression === 'zstd' ? 'none' : 'zstd'
+      await writeFile(
+        logPath(root, doubled.cwd, doubled.id, opposite),
+        opposite === 'zstd' ? MAGIC : `${JSON.stringify(toHeaderLine(doubled))}\n`,
+      )
+      const warn = vi.spyOn(ctx.logger, 'warn').mockImplementation(() => undefined)
+
+      await expect(ctx.sessionPersistence.list()).resolves.toMatchObject([healthy])
+      await expect(ctx.sessionPersistence.listSnapshots()).resolves.toMatchObject([{ header: healthy }])
+      await expect(ctx.sessionPersistence.load(healthy.id)).resolves.toMatchObject({ meta: healthy })
+      await expect(ctx.sessionPersistence.load(doubled.id)).rejects.toThrow(/configured for compression/)
+      expect(warn).toHaveBeenCalledTimes(1)
+      expect(String(warn.mock.calls[0]?.[0])).toMatch(/skipping.*both.*session\.jsonl/s)
+    },
+  )
+
+  it('isolates a doubled session added after the root encoding check was cached', async () => {
+    const root = await freshRoot('dsh-jsonl-late-dual-')
+    const ctx = await mount(root)
+    await expect(ctx.sessionPersistence.list()).resolves.toEqual([])
+    const healthy = meta('late-healthy', '/work')
+    const doubled = meta('late-doubled', '/work')
+    for (const header of [healthy, doubled]) {
+      await ctx.sessionPersistence.create(header)
+      await ctx.sessionPersistence.append(header.id, oneTurnLog())
+    }
+    await writeFile(
+      logPath(root, doubled.cwd, doubled.id, 'none'),
+      `${JSON.stringify(toHeaderLine(doubled))}\n`,
+    )
+
+    await expect(ctx.sessionPersistence.list()).resolves.toMatchObject([healthy])
+  })
+
+  it.each([
+    ['zstd', false],
+    ['none', false],
+    ['zstd', true],
+    ['none', true],
+  ] as const)(
+    'rejects an all-dual %s root instead of presenting it as empty (cached preflight: %s)',
+    async (compression, cachePreflight) => {
+      const root = await freshRoot(`dsh-jsonl-all-dual-${compression}-`)
+      const cached = cachePreflight ? await mount(root, compression) : undefined
+      if (cachePreflight) {
+        await expect(cached!.sessionPersistence.list()).resolves.toEqual([])
+        await expect(cached!.sessionPersistence.listSnapshots()).resolves.toEqual([])
+      }
+      const doubled = meta(`all-dual-${compression}`, '/work')
+      const opposite = compression === 'zstd' ? 'none' : 'zstd'
+      const headerLine = `${JSON.stringify(toHeaderLine(doubled))}\n`
+      await mkdir(sessionDir(root, doubled.cwd, doubled.id), { recursive: true })
+      await writeFile(
+        logPath(root, doubled.cwd, doubled.id, compression),
+        compression === 'zstd' ? await compressZstdFrame(headerLine) : headerLine,
+      )
+      await writeFile(
+        logPath(root, doubled.cwd, doubled.id, opposite),
+        opposite === 'zstd' ? await compressZstdFrame(headerLine) : headerLine,
+      )
+      const ctx = cached ?? await mount(root, compression)
+
+      await expect(ctx.sessionPersistence.list()).rejects.toThrow(/refusing to treat a non-empty.*root as empty/)
+      await expect(ctx.sessionPersistence.listSnapshots()).rejects.toThrow(
+        /refusing to treat a non-empty.*root as empty/,
+      )
+    },
+  )
+
+  it.each([
+    ['zstd', '/a-healthy', '/z-ambiguous'],
+    ['zstd', '/z-healthy', '/a-ambiguous'],
+    ['none', '/a-healthy', '/z-ambiguous'],
+    ['none', '/z-healthy', '/a-ambiguous'],
+  ] as const)(
+    'rejects a healthy %s id that collides with a dual directory (%s vs %s)',
+    async (compression, healthyCwd, ambiguousCwd) => {
+      const root = await freshRoot(`dsh-jsonl-dual-id-${compression}-`)
+      const ctx = await mount(root, compression)
+      const healthy = meta('shared-id', healthyCwd)
+      await ctx.sessionPersistence.create(healthy)
+      await ctx.sessionPersistence.append(healthy.id, oneTurnLog())
+
+      const opposite = compression === 'zstd' ? 'none' : 'zstd'
+      await mkdir(sessionDir(root, ambiguousCwd, healthy.id), { recursive: true })
+      await writeFile(
+        logPath(root, ambiguousCwd, healthy.id, compression),
+        compression === 'zstd' ? MAGIC : '',
+      )
+      await writeFile(
+        logPath(root, ambiguousCwd, healthy.id, opposite),
+        opposite === 'zstd' ? MAGIC : '',
+      )
+
+      await expect(ctx.sessionPersistence.list()).rejects.toThrow(
+        /ambiguous JSONL session id "shared-id".*healthy and dual-encoded/s,
+      )
+      await expect(ctx.sessionPersistence.listSnapshots()).rejects.toThrow(
+        /ambiguous JSONL session id "shared-id".*healthy and dual-encoded/s,
+      )
+    },
+  )
+
   it('rejects roots owned by the opposite encoding in both directions', async () => {
     const rawRoot = await freshRoot('dsh-jsonl-raw-mismatch-')
     const raw = await mount(rawRoot, 'none')
