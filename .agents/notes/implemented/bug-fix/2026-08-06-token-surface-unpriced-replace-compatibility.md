@@ -26,10 +26,12 @@ Both projections share the one fold, so neither gains state fields nor bumps its
 
 ## Consequences
 
-An unpriced replacement holds the total still instead of shrinking it, so the compacted-away span stays counted: `contextBreakdown.messageTokens` retains the overcount, and `contextPressure.projectedTokens` overestimates occupancy only until the next usage sample re-anchors it, because that figure tracks movement since the sample rather than the absolute level. The error direction is safe — overestimating occupancy at worst invites an earlier compaction.
+An unpriced replacement holds the bounded total still. That drift is bidirectional: a historical replacement that shrinks the surface leaves an overcount, while one that expands the surface leaves an undercount. A later provider usage sample re-anchors `contextPressure`, but `contextBreakdown.messageTokens` has no provider anchor and carries the drift forward.
+
+The undercount is not always a safe error direction. If a later correctly metered replacement honestly prices the expanded node and replaces it with a smaller message, its exact signed delta can subtract more than the bounded accumulator carries. [The Discussion #4674 follow-up](2026-08-26-nonnegative-token-projections.md) records the non-negative accumulator guards and state-version migrations required for that valid mixed-era log. The built-in compaction producers inspected there price exact ranges; the compatibility gap comes from the earlier unpriced expansion.
 
 The loud failure survives where it still means something: a range-mismatched adjacent claim is a current producer bug and still throws.
 
 ## Testing
 
-`packages/llm/token-meter/tests/context-breakdown-projection.spec.ts` pins the neutral fold for the no-claim and expired-claim replacements, the throw for a mismatched claim, and the exact pricing for a matched one. `packages/llm/token-meter/tests/token-usage-projection.spec.ts` pins `contextPressure` holding still across an unpriced replacement.
+`packages/llm/token-meter/tests/context-breakdown-projection.spec.ts` pins the neutral fold for the no-claim and expired-claim replacements, the throw for a mismatched claim, and the exact pricing for a matched one. `packages/llm/token-meter/tests/token-usage-projection.spec.ts` pins `contextPressure` holding still across an unpriced replacement. The linked follow-up adds the expanding-replacement sequence and the later honest claim.

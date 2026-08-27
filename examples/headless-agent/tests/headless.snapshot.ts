@@ -3,6 +3,7 @@ import { createServer } from 'node:http'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { delimiter, dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { Context } from '@deepseek-ai/cordis'
 import {
   normalizeSessionLog,
   normalizeSessionSnapshot,
@@ -15,10 +16,21 @@ import {
   type NormalizeContext,
 } from '@deepseek-ai/dsh-acp-snapshot'
 import { LOADER_SMOKE_TEST_TIMEOUT_MS, runLoaderSmoke } from '@deepseek-ai/dsh-loader-smoke'
+import { createUserMessage } from '@deepseek-ai/dsh-llm'
+import TokenMeter from '@deepseek-ai/dsh-token-meter'
+import SessionStore, {
+  SESSION_FORMAT_VERSION,
+  SessionId,
+  type SessionEvent,
+  type SessionHeader,
+} from '@deepseek-ai/dsh-session'
+import JsonlSessionPersistence from '@deepseek-ai/dsh-session-persistence-jsonl'
 import {
   decompressZstdFrame,
   scanZstdFrames,
 } from '@deepseek-ai/dsh-session-persistence-jsonl/src/zstd.ts'
+// Type-only: resolves the compaction shadow-price SessionEventMap entries.
+import type {} from '@deepseek-ai/dsh-compaction'
 import { describe, expect, it } from 'vitest'
 
 const snapshotsDir = join(dirname(fileURLToPath(import.meta.url)), 'snapshots')
@@ -38,6 +50,12 @@ const compactionScenarioDir = join(snapshotsDir, 'compaction-recovery')
 const compactionSessionFixture = join(compactionScenarioDir, 'session.jsonl')
 const compactionStreamExpected = join(compactionScenarioDir, 'stream-json.expected.jsonl')
 const compactionConfigPath = fileURLToPath(new URL('../compaction.cordis.snapshot.yml', import.meta.url))
+const tokenProjectionScenarioDir = join(snapshotsDir, 'token-projection-recovery')
+const tokenProjectionReplay = join(tokenProjectionScenarioDir, 'replay.jsonl')
+const tokenProjectionOverride = join(tokenProjectionScenarioDir, 'replay.override.json')
+const tokenProjectionSessionExpected = join(tokenProjectionScenarioDir, 'session.expected.jsonl')
+const tokenProjectionStreamExpected = join(tokenProjectionScenarioDir, 'stream-json.expected.jsonl')
+const tokenProjectionConfigPath = fileURLToPath(new URL('../token-projection.cordis.snapshot.yml', import.meta.url))
 const credentialsScenarioDir = join(snapshotsDir, 'missing-credential')
 const credentialsConfigPath = fileURLToPath(new URL('../credentials.cordis.snapshot.yml', import.meta.url))
 // Same keyless composition as the missing-credential scenario: the endpoint is
@@ -232,6 +250,74 @@ async function persistedLogs(cwd: string, root: string = join(cwd, '.sessions'))
   }))
 }
 
+/** Seed a completed session whose bounded projection drifted low on a legacy replacement. */
+async function seedTokenProjectionSession(root: string, cwd: string): Promise<string> {
+  const ctx = new Context()
+  await ctx.plugin(SessionStore)
+  await ctx.plugin(TokenMeter)
+  await ctx.plugin(JsonlSessionPersistence, { root, compression: 'none' })
+  const id = SessionId('token-projection-recovery')
+  const meta: SessionHeader = {
+    version: SESSION_FORMAT_VERSION,
+    id,
+    createdAt: 1,
+    cwd,
+    delegationDepth: 0,
+  }
+  const original = createUserMessage({
+    content: [{ type: 'text', text: 'small pre-compaction surface' }],
+    source: { kind: 'user' },
+  })
+  const expanded = createUserMessage({
+    content: [{ type: 'text', text: 'expanded historical replacement '.repeat(8) }],
+    source: { kind: 'plugin', plugin: 'legacy' },
+  })
+  const checkpoint = createUserMessage({
+    content: [{ type: 'text', text: 'compact checkpoint' }],
+    source: { kind: 'plugin', plugin: 'compact' },
+  })
+  const events: SessionEvent[] = [
+    { type: 'turn/start', seq: 0, time: 10, data: { turn: 1 } },
+    { type: 'user/message', seq: 1, time: 11, data: original, surfaceOp: 'append' },
+    {
+      type: 'user/message',
+      seq: 2,
+      time: 12,
+      data: expanded,
+      surfaceOp: { op: 'replace', start: 1, end: 1 },
+      sourceEventSeqs: [1],
+    },
+    {
+      type: 'compaction/prune',
+      seq: 3,
+      time: 13,
+      data: {
+        shadowedRange: { start: 2, end: 2 },
+        shadowedSeqs: [2],
+        shadowedTokenCount: ctx.tokenMeter.estimateMessage(expanded),
+      },
+    },
+    {
+      type: 'user/message',
+      seq: 4,
+      time: 14,
+      data: checkpoint,
+      surfaceOp: { op: 'replace', start: 2, end: 2 },
+      sourceEventSeqs: [2],
+    },
+    { type: 'turn/end', seq: 5, time: 15, data: { turn: 1, reason: { kind: 'completed' } } },
+  ]
+  try {
+    await ctx.sessionPersistence.create(meta)
+    await ctx.sessionPersistence.append(id, events)
+    const location = ctx.sessionPersistence.locate(meta)
+    if (location === undefined) throw new Error('JSONL backend did not locate the token projection seed')
+    return location.path
+  } finally {
+    await ctx.fiber.dispose()
+  }
+}
+
 /** Install the keyless product-CLI adapter into the temporary headless profile. */
 async function prepareCliMockFixture(cwd: string): Promise<void> {
   const fixtureDir = join(cwd, '.dsh', 'profiles', 'headless', 'snapshot-fixtures')
@@ -421,6 +507,57 @@ describe('headless stream-json snapshots', () => {
     const normalized = normalizeHeadlessStream(result.stdout, runCwd)
     if (refreshing) await writeFile(compactionStreamExpected, normalized)
     expect(normalized).toBe(await readFile(compactionStreamExpected, 'utf8'))
+  }, LOADER_SMOKE_TEST_TIMEOUT_MS)
+
+  it('resumes after legacy unpriced expansion drift with non-negative token projections', async () => {
+    let runCwd = ''
+    let sessionPath = ''
+    const result = await runLoaderSmoke({
+      label: 'non-negative token projection headless snapshot',
+      tempDirPrefix: 'headless-snapshot-token-projection-',
+      binScript,
+      libBinScript: binScript,
+      configPath: tokenProjectionConfigPath,
+      binArgs: [tokenProjectionConfigPath, 'Continue after historical unpriced-replacement drift.'],
+      tsconfigPath,
+      env: {
+        DSH_SNAPSHOT_FILE: tokenProjectionReplay,
+        DSH_SNAPSHOT_OVERRIDE: tokenProjectionOverride,
+        DSH_SNAPSHOT_PROJECTIONS: '1',
+        NODE_OPTIONS: [process.env.NODE_OPTIONS, '--disable-warning=ExperimentalWarning'].filter(Boolean).join(' '),
+      },
+      prepare: async (cwd) => {
+        runCwd = cwd
+        sessionPath = await seedTokenProjectionSession(join(cwd, '.sessions'), cwd)
+      },
+      inspect: async () => {
+        const session = normalizeSessionSnapshot(
+          await readFile(sessionPath, 'utf8'),
+          { sessionIds: [SessionId('token-projection-recovery')], cwd: runCwd },
+        )
+        if (refreshing) await writeFile(tokenProjectionSessionExpected, session)
+        expect(session).toBe(await readFile(tokenProjectionSessionExpected, 'utf8'))
+      },
+    })
+
+    expect(result.stderr).toBe('')
+    const normalized = normalizeHeadlessStream(result.stdout, runCwd)
+    if (refreshing) await writeFile(tokenProjectionStreamExpected, normalized)
+    expect(normalized).toBe(await readFile(tokenProjectionStreamExpected, 'utf8'))
+    expect(parseJsonl(normalized).at(-1)).toMatchObject({
+      type: 'result',
+      output: 'TOKEN PROJECTIONS RECOVERED',
+      projections: {
+        values: {
+          contextBreakdown: { messageTokens: 0 },
+          contextPressure: {},
+        },
+        rows: {
+          contextBreakdown: { ver: 3, seq: 6, val: { messageTokens: 0 } },
+          contextPressure: { ver: 5, seq: 6, val: { surfaceTokens: 0 } },
+        },
+      },
+    })
   }, LOADER_SMOKE_TEST_TIMEOUT_MS)
 
   it('logs actionable missing-credential guidance through the one-shot app', async () => {

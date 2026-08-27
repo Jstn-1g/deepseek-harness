@@ -48,13 +48,15 @@ const breakdownSchema = z.object({
  * rides {@link foldSurfaceProjection} — the same O(1) fold the occupancy
  * projection uses — so fully metered logs equal `measure().surfaceTokens` at
  * every event boundary and compaction shrinks the figure by its logged shadow
- * price. A replacement without a claim preserves the previous total. The
- * state is a fixed handful of numbers, so the persisted checkpoint stays
- * O(1) over the session's life.
+ * price. A historical replacement without a claim preserves the previous
+ * total, so an expansion can leave the bounded fold below the positional
+ * surface. The accumulator clamps at zero if a later honest claim subtracts
+ * more than that drifted total carries. The state is a fixed handful of
+ * numbers, so the persisted checkpoint stays O(1) over the session's life.
  */
 export const contextBreakdownProjectionDefinition = {
   key: 'contextBreakdown',
-  stateVersion: 2,
+  stateVersion: 3,
   stateSchema: contextBreakdownStateSchema,
   init: () => ({ systemTokens: 0, toolsTokens: 0, messageTokens: 0 }),
   apply: (state, event) => {
@@ -74,7 +76,7 @@ export const contextBreakdownProjectionDefinition = {
     return {
       systemTokens,
       toolsTokens,
-      messageTokens: state.messageTokens + fold.deltaTokens,
+      messageTokens: Math.max(0, state.messageTokens + fold.deltaTokens),
       ...fold.claim === undefined ? {} : { claim: fold.claim },
     }
   },

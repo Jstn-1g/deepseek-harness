@@ -2,5 +2,5 @@
 # side as of the last confirmed-consistent state. Both languages carry equal authority;
 # after editing either side, bring the other along and re-record with:
 #   pnpm run verify-translation-pairing --write .agents/notes/implemented/bug-fix/2026-08-06-token-surface-unpriced-replace-compatibility.md
-2026-08-06-token-surface-unpriced-replace-compatibility.md: cf672a426f20fa65aea9b7b6391a002d41631b4c
-2026-08-06-token-surface-unpriced-replace-compatibility.zh.md: 2fc269ebac0e0179e6bea525bec7df915996bc7e
+2026-08-06-token-surface-unpriced-replace-compatibility.md: 1a838be00822189a1af410aff7f229e12b04d884
+2026-08-06-token-surface-unpriced-replace-compatibility.zh.md: 52b11d7f12741896a0814723dd4350f5220e3e23

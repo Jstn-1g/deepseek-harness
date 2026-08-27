@@ -227,6 +227,71 @@ describe('contextBreakdown session projection', () => {
       ))
   })
 
+  it('clamps after a legacy unpriced expansion leaves the bounded fold below an honest claim', () => {
+    const definition = contextBreakdownProjectionDefinition
+    const original = createUserMessage({
+      content: [{ type: 'text', text: 'small' }],
+      source: { kind: 'user' },
+    })
+    const expanded = createUserMessage({
+      content: [{ type: 'text', text: 'expanded historical replacement '.repeat(8) }],
+      source: { kind: 'plugin', plugin: 'legacy' },
+    })
+    const checkpoint = createUserMessage({
+      content: [{ type: 'text', text: 'checkpoint' }],
+      source: { kind: 'plugin', plugin: 'compact' },
+    })
+    const append = {
+      type: 'user/message',
+      seq: 1,
+      time: 0,
+      data: original,
+      surfaceOp: 'append',
+    } as unknown as SessionEvent
+    const expandWithoutClaim = {
+      type: 'user/message',
+      seq: 2,
+      time: 0,
+      data: expanded,
+      surfaceOp: { op: 'replace', start: 1, end: 1 },
+      sourceEventSeqs: [1],
+    } as unknown as SessionEvent
+    const meter = {
+      type: 'compaction/prune',
+      seq: 3,
+      time: 0,
+      data: {
+        shadowedRange: { start: 2, end: 2 },
+        shadowedSeqs: [2],
+        shadowedTokenCount: estimateMessage(expanded),
+      },
+    } as unknown as SessionEvent
+    const replace = {
+      type: 'user/message',
+      seq: 4,
+      time: 0,
+      data: checkpoint,
+      surfaceOp: { op: 'replace', start: 2, end: 2 },
+      sourceEventSeqs: [2],
+    } as unknown as SessionEvent
+
+    let state = definition.apply(definition.init(), append)
+    const boundedTotal = state.messageTokens
+    state = definition.apply(state, expandWithoutClaim)
+    expect(state.messageTokens).toBe(boundedTotal)
+    expect(estimateMessage(expanded) - estimateMessage(checkpoint)).toBeGreaterThan(boundedTotal)
+    state = definition.apply(state, meter)
+    state = definition.apply(state, replace)
+
+    const parsedState = definition.stateSchema.parse(state)
+    expect(parsedState.messageTokens).toBe(0)
+    expect(definition.wire.viewSchema.parse(definition.wire.view(parsedState))).toEqual({
+      systemTokens: 0,
+      toolsTokens: 0,
+      messageTokens: 0,
+    })
+  })
+
   it('keeps the persisted checkpoint O(1) as the surface grows and compacts', async () => {
     const { ctx, session } = await harness()
     const first = appendUser(session, 'the first of many messages')
@@ -270,11 +335,28 @@ describe('contextBreakdown session projection', () => {
     const checkpoint = JSON.parse(JSON.stringify(
       ctx.sessionProjections.checkpoint(session),
     )) as ReturnType<typeof ctx.sessionProjections.checkpoint>
+    expect(checkpoint.contextBreakdown?.ver).toBe(3)
 
     await meterFiber.dispose()
     expect(ctx.sessionProjections.snapshot(session).values).not.toHaveProperty('contextBreakdown')
 
     await ctx.plugin(TokenMeter)
+    const staleCheckpoint = {
+      ...checkpoint,
+      contextBreakdown: {
+        ...checkpoint.contextBreakdown!,
+        ver: 2,
+        val: { systemTokens: 0, toolsTokens: 0, messageTokens: -1 },
+      },
+    }
+    expect(ctx.sessionProjections.viewCheckpoint(staleCheckpoint)).not.toHaveProperty('contextBreakdown')
+    const refolded = ctx.sessionProjections.restore(staleCheckpoint, session.events, 0)
+    expect(refolded.checkpoint.contextBreakdown?.ver).toBe(3)
+    expect(refolded.snapshot.values.contextBreakdown).toEqual({
+      systemTokens: estimateSystemTokens({ config: CONFIG, system: 'You are terse.' }),
+      toolsTokens: 0,
+      messageTokens: 9,
+    })
     expect(ctx.sessionProjections.viewCheckpoint(checkpoint).contextBreakdown).toEqual({
       systemTokens: estimateSystemTokens({ config: CONFIG, system: 'You are terse.' }),
       toolsTokens: 0,

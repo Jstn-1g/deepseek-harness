@@ -166,14 +166,16 @@ export const tokenUsageProjectionDefinition = {
  * `projectedTokens` — the sample plus the surface's signed movement since it
  * was taken — so occupancy answers for the next request rather than the last
  * one. The total rides {@link foldSurfaceProjection}, so the state stays O(1)
- * and a replacement shrinks it by its logged shadow price. A replacement
- * without a claim preserves the previous total. A usage sample is stamped
- * BEFORE the same event joins the surface, so an `assistant/message` anchors
- * against the surface its own request saw.
+ * and a replacement shrinks it by its logged shadow price. A historical
+ * replacement without a claim preserves the previous total, so an expansion
+ * can leave the bounded fold below the positional surface. If a later honest
+ * claim subtracts more than that drifted total carries, it clamps at zero. A
+ * usage sample is stamped BEFORE the same event joins the surface, so an
+ * `assistant/message` anchors against the surface its own request saw.
  */
 export const contextPressureProjectionDefinition = {
   key: 'contextPressure',
-  stateVersion: 4,
+  stateVersion: 5,
   stateSchema: contextPressureStateSchema,
   init: () => ({ surfaceTokens: 0 }),
   apply: (state, event) => {
@@ -198,7 +200,7 @@ export const contextPressureProjectionDefinition = {
       }
     }
     if (fold.deltaTokens !== 0) {
-      next = { ...next, surfaceTokens: next.surfaceTokens + fold.deltaTokens }
+      next = { ...next, surfaceTokens: Math.max(0, next.surfaceTokens + fold.deltaTokens) }
     }
     // A defined fold.claim is always freshly built, so presence decides claim
     // bookkeeping: no claim before or after this event leaves `next` as is.

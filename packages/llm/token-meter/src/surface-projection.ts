@@ -12,7 +12,8 @@
  * The counts are exact by construction: producers derive them from the same
  * fixed estimator this module prices appends with. A replacement without an
  * armed claim folds with zero delta because bounded state cannot reconstruct
- * the replaced range; this preserves replay at the cost of possible drift.
+ * the replaced range; this preserves replay at the cost of possible drift in
+ * either direction (high after a shrink, low after an expansion).
  *
  * @module @deepseek-ai/dsh-token-meter/surface-projection
  */

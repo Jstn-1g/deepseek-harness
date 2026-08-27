@@ -3,12 +3,13 @@ import { Context } from '@deepseek-ai/cordis'
 import { createMessage, createUserMessage } from '@deepseek-ai/dsh-llm'
 import type { TokenUsage } from '@deepseek-ai/dsh-llm'
 import SessionStore from '@deepseek-ai/dsh-session'
-import type { Session } from '@deepseek-ai/dsh-session'
+import type { Session, SessionEvent } from '@deepseek-ai/dsh-session'
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection'
 import TokenMeter from '@deepseek-ai/dsh-token-meter'
 import type { ContextPressureProjection, TokenUsageProjection } from '@deepseek-ai/dsh-token-meter/client'
 import { CompactionId } from '@deepseek-ai/dsh-compaction'
-import type {} from '../src/usage-projection.ts'
+import { estimateMessage } from '../src/estimate.ts'
+import { contextPressureProjectionDefinition } from '../src/usage-projection.ts'
 
 const ZERO: TokenUsageProjection = {
   uncachedInputTokens: 0,
@@ -375,12 +376,28 @@ describe('contextPressure session projection', () => {
     const checkpoint = JSON.parse(JSON.stringify(
       ctx.sessionProjections.checkpoint(session),
     )) as ReturnType<typeof ctx.sessionProjections.checkpoint>
-    expect(checkpoint.contextPressure?.ver).toBe(4)
+    expect(checkpoint.contextPressure?.ver).toBe(5)
 
     await meterFiber.dispose()
     expect(ctx.sessionProjections.snapshot(session).values).not.toHaveProperty('contextPressure')
 
     await ctx.plugin(TokenMeter)
+    const staleCheckpoint = {
+      ...checkpoint,
+      contextPressure: {
+        ...checkpoint.contextPressure!,
+        ver: 4,
+        val: { surfaceTokens: -1 },
+      },
+    }
+    expect(ctx.sessionProjections.viewCheckpoint(staleCheckpoint)).not.toHaveProperty('contextPressure')
+    const refolded = ctx.sessionProjections.restore(staleCheckpoint, session.events, 0)
+    expect(refolded.checkpoint.contextPressure?.ver).toBe(5)
+    expect(refolded.snapshot.values.contextPressure).toEqual({
+      pressureTokens: 42,
+      projectedTokens: 42,
+      contextWindow: 64_000,
+    })
     expect(ctx.sessionProjections.viewCheckpoint(checkpoint).contextPressure).toEqual({
       pressureTokens: 42,
       projectedTokens: 42,
@@ -459,5 +476,66 @@ describe('contextPressure session projection', () => {
       sourceEventSeqs: [question],
     })
     expect(pressure(ctx, session).projectedTokens).toBe(0)
+  })
+
+  it('clamps after a legacy unpriced expansion leaves the bounded fold below an honest claim', () => {
+    const definition = contextPressureProjectionDefinition
+    const original = createUserMessage({
+      content: [{ type: 'text', text: 'small' }],
+      source: { kind: 'user' },
+    })
+    const expanded = createUserMessage({
+      content: [{ type: 'text', text: 'expanded historical replacement '.repeat(8) }],
+      source: { kind: 'plugin', plugin: 'legacy' },
+    })
+    const checkpoint = createUserMessage({
+      content: [{ type: 'text', text: 'checkpoint' }],
+      source: { kind: 'plugin', plugin: 'compact' },
+    })
+    const append = {
+      type: 'user/message',
+      seq: 1,
+      time: 0,
+      data: original,
+      surfaceOp: 'append',
+    } as unknown as SessionEvent
+    const expandWithoutClaim = {
+      type: 'user/message',
+      seq: 2,
+      time: 0,
+      data: expanded,
+      surfaceOp: { op: 'replace', start: 1, end: 1 },
+      sourceEventSeqs: [1],
+    } as unknown as SessionEvent
+    const meter = {
+      type: 'compaction/prune',
+      seq: 3,
+      time: 0,
+      data: {
+        shadowedRange: { start: 2, end: 2 },
+        shadowedSeqs: [2],
+        shadowedTokenCount: estimateMessage(expanded),
+      },
+    } as unknown as SessionEvent
+    const replace = {
+      type: 'user/message',
+      seq: 4,
+      time: 0,
+      data: checkpoint,
+      surfaceOp: { op: 'replace', start: 2, end: 2 },
+      sourceEventSeqs: [2],
+    } as unknown as SessionEvent
+
+    let state = definition.apply(definition.init(), append)
+    const boundedTotal = state.surfaceTokens
+    state = definition.apply(state, expandWithoutClaim)
+    expect(state.surfaceTokens).toBe(boundedTotal)
+    expect(estimateMessage(expanded) - estimateMessage(checkpoint)).toBeGreaterThan(boundedTotal)
+    state = definition.apply(state, meter)
+    state = definition.apply(state, replace)
+
+    const parsedState = definition.stateSchema.parse(state)
+    expect(parsedState.surfaceTokens).toBe(0)
+    expect(definition.wire.viewSchema.parse(definition.wire.view(parsedState))).toEqual({})
   })
 })

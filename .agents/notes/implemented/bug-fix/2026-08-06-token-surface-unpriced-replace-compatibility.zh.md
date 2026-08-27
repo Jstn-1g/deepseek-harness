@@ -26,10 +26,12 @@ Status: implemented
 
 ## 影响
 
-未计价的替换让总量保持不动而不是缩小，因此被压缩（compaction）掉的区段仍被计入：`contextBreakdown.messageTokens` 保留这部分多计的量；`contextPressure.projectedTokens` 会高估占用率，但只持续到下一个用量样本重新锚定为止，因为该数字追踪的是自样本以来的增减，而非绝对水平。误差方向是安全的：高估占用率最坏不过是招致一次更早的压缩。
+未计价的替换会让有界总量保持不动，因此漂移可能朝两个方向发生：历史替换若缩小表层就会留下多计量，若扩大表层就会留下少计量。后续提供方用量样本会重新锚定 `contextPressure`，但 `contextBreakdown.messageTokens` 没有提供方锚点，会继续携带这份漂移。
+
+少计量并不总是安全的误差方向。如果后续一次正确计量的替换如实对扩张后的节点计价，并用更小的消息替换它，精确的带符号增量就可能减去超过有界累计值所持有的量。[Discussion #4674 的后续 Agent Note](2026-08-26-nonnegative-token-projections.zh.md)记录了这类有效跨时代日志所需的非负累计值保护与状态版本迁移。该记录所检查的内置压缩生产方会精确计价区间；兼容性缺口来自更早的未计价扩张。
 
 响亮失败保留在它仍有意义的地方：区间不匹配的相邻声明是现行生产方的缺陷，仍会抛出异常。
 
 ## 测试
 
-`packages/llm/token-meter/tests/context-breakdown-projection.spec.ts` 钉住了无声明与声明过期两种替换的中性折叠、声明区间不匹配时的抛出异常，以及声明匹配时的精确计价。`packages/llm/token-meter/tests/token-usage-projection.spec.ts` 钉住了 `contextPressure` 在一次未计价替换前后保持不动。
+`packages/llm/token-meter/tests/context-breakdown-projection.spec.ts` 钉住了无声明与声明过期两种替换的中性折叠、声明区间不匹配时的抛出异常，以及声明匹配时的精确计价。`packages/llm/token-meter/tests/token-usage-projection.spec.ts` 钉住了 `contextPressure` 在一次未计价替换前后保持不动。上面链接的后续记录补充了扩张替换与后来如实计价声明的序列。
