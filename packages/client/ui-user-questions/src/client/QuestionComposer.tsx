@@ -258,7 +258,7 @@ function QuestionFlow({ pending, t }: { pending: PendingQuestion } & Pick<Questi
         aria-labelledby={`question-${pending.key}-${String(index)}`}
       >
         <header className={css.header}>
-          <div className={css.headingBlock}>
+          <div className={css.headingBlock} data-question-heading-scroll tabIndex={0}>
             {question.header !== undefined && <div className={css.eyebrow}>{question.header}</div>}
             <h2 className={css.title} id={`question-${pending.key}-${String(index)}`}>
               {question.question}

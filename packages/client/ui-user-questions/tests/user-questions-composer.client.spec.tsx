@@ -121,6 +121,32 @@ describe('QuestionComposer', () => {
     expect(screen.getByRole<HTMLButtonElement>('button', { name: '正在提交…' }).disabled).toBe(true)
   })
 
+  it('keeps a long question in a keyboard-scrollable header while choices and actions stay outside it', () => {
+    const longQuestion = '请确认这个包含大量上下文的决定。'.repeat(80)
+    const carrier = new PendingWait(
+      'question',
+      RpcId('long-question'),
+      SID,
+      {
+        questions: [{
+          id: 'decision',
+          question: longQuestion,
+          options: [{ label: '继续' }],
+        }],
+      },
+      vi.fn(() => Promise.resolve<RpcReceipt>({ accepted: true })),
+    )
+    render(<QuestionComposer matched={carrier} interactions={[carrier]} {...kit} />)
+
+    const headingScroll = screen.getByText(longQuestion).closest('[data-question-heading-scroll]')
+    const optionScroll = screen.getByRole('radiogroup').closest('[data-question-scroll]')
+    expect(headingScroll?.getAttribute('tabindex')).toBe('0')
+    expect(headingScroll?.contains(screen.getByRole('radio', { name: '继续' }))).toBe(false)
+    expect(headingScroll?.contains(screen.getByRole('button', { name: '提交' }))).toBe(false)
+    expect(optionScroll?.contains(screen.getByRole('radio', { name: '继续' }))).toBe(true)
+    expect(optionScroll?.contains(screen.getByRole('button', { name: '提交' }))).toBe(false)
+  })
+
   it('renders plan detail through the shared assistant Markdown primitive', () => {
     const carrier = new PendingWait(
       'question',

@@ -62,7 +62,9 @@
 }
 
 /* Figma 1019:36938 header, user-tuned: heading block left, close right; the
-   pager sits in the footer to balance the card. */
+   pager sits in the footer to balance the card. The header owns at most half
+   of the card's viewport-relative cap so one long question cannot consume the
+   option scrollport below it. */
 .header {
   display: flex;
   align-items: flex-start;
@@ -74,6 +76,12 @@
 
 .headingBlock {
   min-width: 0;
+  /* The header's 20px top inset plus this cap stays within half of the card's
+     min(60vh, 520px) ceiling. The complete question remains reachable here
+     while the sibling body keeps an independent scroll seat for its options. */
+  max-height: min(calc(30vh - 20px), 240px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
 }
 
 .eyebrow {
@@ -89,6 +97,7 @@
   font-size: 16px;
   line-height: 22px;
   font-weight: 500;
+  overflow-wrap: anywhere;
 }
 
 .detail {
