@@ -131,6 +131,66 @@ describe('web e2e: settings modal and General preferences', () => {
     expect(tripwire.pageErrors).toEqual([])
   }, 60_000)
 
+  it('keeps every settings section reachable when the navigation is shorter than its rows', async () => {
+    onTestFailed(() => saveFailureShot(page, 'web-e2e-settings-nav-scroll'))
+    const originalViewport = page.viewportSize()
+    if (originalViewport === null) throw new Error('settings page has no viewport')
+
+    await page.setViewportSize({ width: 900, height: 260 })
+    try {
+      await page.getByRole('button', { name: '设置', exact: true }).click()
+      const dialog = page.getByRole('dialog', { name: '设置' })
+      await dialog.waitFor({ timeout: 10_000 })
+      const navButtons = dialog.locator('nav').getByRole('button')
+      expect(await navButtons.count()).toBeGreaterThan(3)
+      const target = navButtons.last()
+      const navList = target.locator('..')
+      await navList.evaluate((element) => { element.scrollTop = 0 })
+      const initial = await navList.evaluate(element => ({
+        clientHeight: element.clientHeight,
+        scrollHeight: element.scrollHeight,
+        scrollTop: element.scrollTop,
+      }))
+      expect(initial.scrollHeight).toBeGreaterThan(initial.clientHeight)
+      expect(initial.scrollTop).toBe(0)
+
+      // Opening focus lands on Close. Traverse backward through the real
+      // dialog controls until the final section row owns focus; the browser
+      // must reveal that row inside the nav's own scrollport.
+      let reachedTarget = false
+      for (let index = 0; index < 8; index += 1) {
+        await page.keyboard.press('Shift+Tab')
+        reachedTarget = await target.evaluate(element => document.activeElement === element)
+        if (reachedTarget) break
+      }
+      expect(reachedTarget).toBe(true)
+      const revealed = await target.evaluate((element) => {
+        const list = element.parentElement
+        if (list === null) throw new Error('settings nav row has no list')
+        const listRect = list.getBoundingClientRect()
+        const rowRect = element.getBoundingClientRect()
+        return {
+          listBottom: listRect.bottom,
+          listTop: listRect.top,
+          overflowY: getComputedStyle(list).overflowY,
+          rowBottom: rowRect.bottom,
+          rowTop: rowRect.top,
+          scrollTop: list.scrollTop,
+        }
+      })
+      expect(revealed.overflowY).toBe('auto')
+      expect(revealed.scrollTop).toBeGreaterThan(0)
+      expect(revealed.rowTop).toBeGreaterThanOrEqual(revealed.listTop - 1)
+      expect(revealed.rowBottom).toBeLessThanOrEqual(revealed.listBottom + 1)
+      await page.keyboard.press('Enter')
+      await expect.poll(() => target.getAttribute('aria-current'), { timeout: 5_000 }).toBe('true')
+      expect(tripwire.pageErrors).toEqual([])
+    } finally {
+      if (await page.getByRole('dialog').count() > 0) await page.keyboard.press('Escape')
+      await page.setViewportSize(originalViewport)
+    }
+  }, 60_000)
+
   it('stores Permission as the default for future sessions without changing an existing session', async () => {
     onTestFailed(() => saveFailureShot(page, 'web-e2e-settings-permission'))
     const existing = scaffold.ctx.sessions.create(SessionId('settings-permission-before'))
