@@ -357,15 +357,22 @@ describe('dsh-tool-subagent-report', () => {
     aborted.abort()
     expect((await callReport(ctx, child, 'cancelled', aborted.signal)).isError).toBe(true)
 
+    const childRequest = await vi.waitFor(() => {
+      const request = adapter.requests.find(candidate => candidate.sessionId === child.id)
+      expect(request).toBeDefined()
+      return request as GenerateOptions
+    })
+    childRequest.signal?.addEventListener('abort', () => { adapter.release(child.id) }, { once: true })
     await disposable.dispose()
     expect((await callReport(ctx, child, 'orphaned')).isError).toBe(true)
 
-    adapter.release()
-    const draining = ctx.subagents.drainContinuableDescendants([child])
-    await expect(ctx.subagents.reportFrom(child, [{ type: 'text', text: 'draining' }], {
+    const { child: drainingChild } = await startChild(ctx, parent, 'draining child')
+    const draining = ctx.subagents.drainContinuableDescendants([parent])
+    await expect(ctx.subagents.reportFrom(drainingChild, [{ type: 'text', text: 'draining' }], {
       delivery: 'quiet',
       signal: testSignal,
     })).rejects.toMatchObject({ code: 'DRAINING' })
+    adapter.release(drainingChild.id)
     await draining
   })
 
@@ -534,19 +541,22 @@ describe('dsh-tool-subagent-report', () => {
     expect(ctx.sessions.list()).toEqual([parent.session])
   })
 
-  it('accepts a report into a host-disposing but still-registered parent', async () => {
-    const { ctx } = await setup()
+  it('accepts a report while host disposal is still waiting for parent quiescence', async () => {
+    const { ctx, adapter } = await setup()
     const parentHandle = await ctx.agents.create({
       sessionId: SessionId('disposing-parent'),
       agentOptions: { provider: 'mock', model: 'mock' },
     })
     const { child } = await startChild(ctx, parentHandle.agent)
-    // Host-owned disposal starts asynchronously; the parent stays registered
-    // until quiescence, and registry presence — not disposal state — is the
-    // acceptance gate (pins the README contract).
+    await startHeldParentTurn(parentHandle.agent, adapter)
+    // Disposal has started, but the parent is still waiting for its own turn
+    // to quiesce, so Agent-scope cleanup has not published the descendant
+    // cutoff yet. Registry presence remains the authority gate in this window.
     const disposing = parentHandle.dispose()
     const accepted = await callReport(ctx, child, 'during-close')
     expect(accepted.isError).toBe(false)
+    adapter.release(parentHandle.agent.id)
+    adapter.release(child.id)
     await disposing
     expect((await callReport(ctx, child, 'after-close')).isError).toBe(true)
   })

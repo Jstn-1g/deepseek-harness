@@ -90,7 +90,7 @@ A request is validated against the provider's advertised capabilities, a durable
 
 ### Continuable flow
 
-The manager reserves a child identity, resolves the durable descriptor, creates (or cold-resumes) the child Agent, installs it in an Activation, and submits the prompt. Later messages become FIFO turns through the child's own inbox; an absent Activation cold-resumes from the persisted session. When a resident Activation settles, the manager tells the child's direct parent in the parent's own turn stream.
+The manager reserves a child identity, resolves the durable descriptor, creates (or cold-resumes) the child Agent, installs it in an Activation, and submits the prompt. Later messages become FIFO turns through the child's own inbox; an absent Activation cold-resumes from the persisted session. A continuation-managed parent retains its direct children; every other exact parent Agent receives one scope cleanup that closes descendant admission and awaits child-first release before that parent leaves the registry. When a resident Activation settles, the manager tells the child's direct parent in the parent's own turn stream.
 
 ### Ownership and invariants
 
@@ -128,7 +128,7 @@ One user-role parent message opening with the outcome — `Background subagent <
 
 #### Token effect
 
-One notice per settled Activation in the parent's request, sized by the child's final message. A child that both reports and settles costs the parent both.
+One notice per settled Activation in an active parent's request, sized by the child's final message. A child that both reports and settles costs the parent both. During exact-parent disposal, the scope drain records and then durably clears any teardown notice that crossed after the parent's initial inbox clear, so it cannot reappear on resume.
 
 #### KV Cache effect
 

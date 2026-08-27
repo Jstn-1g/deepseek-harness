@@ -90,7 +90,7 @@ kind: "package-reference"
 
 ### 可继续流程
 
-管理器预留子 agent 身份、解析持久化描述符、创建（或冷恢复）子 agent、把它安装进 Activation 并提交提示词。后续消息经子 agent 自己的 inbox 成为 FIFO 轮次；没有 Activation 时从持久化会话冷恢复。当驻留 Activation 结算时，管理器会在父级自身的轮次流中告知该子级的直接父级。
+管理器预留子 agent 身份、解析持久化描述符、创建（或冷恢复）子 agent、把它安装进 Activation 并提交提示词。后续消息经子 agent 自己的 inbox 成为 FIFO 轮次；没有 Activation 时从持久化会话冷恢复。由 continuation 管理的 parent 会保留其直接 child；其他每个确切 parent Agent 都会获得一个作用域 cleanup，在该 parent 离开注册表前关闭后代准入并等待按 child-first 顺序释放。当驻留 Activation 结算时，管理器会在父级自身的轮次流中告知该子级的直接父级。
 
 ### 所有权与不变式
 
@@ -128,7 +128,7 @@ kind: "package-reference"
 
 #### Token 影响
 
-父级请求中，每个已结算的 Activation 一条通知，长度取决于子级的最终消息。如果子级既上报又结算，父级请求会同时承担两者。
+活跃父级的请求中，每个已结算的 Activation 一条通知，长度取决于子级的最终消息。如果子级既上报又结算，父级请求会同时承担两者。确切父级 dispose 期间，作用域 drain 会记录、继而持久清除父级首次清空 inbox 后到达的任何拆卸通知，使其无法在恢复时重新出现。
 
 #### KV Cache 影响
 

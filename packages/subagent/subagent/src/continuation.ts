@@ -361,6 +361,8 @@ export class SubagentContinuationManager {
   private readonly locks = new ChildLock()
   /** Structural Cordis owner of every Activation handle. */
   private readonly ownerCtx: Context
+  /** Exact non-continuation parents whose Agent scope owns a descendant drain. */
+  private readonly parentDrainInstalled = new WeakSet<Agent>()
   /**
    * Exact roots whose host teardown has begun, with the live lineage members
    * observed under each root. Entries remain until that exact root leaves the
@@ -759,7 +761,11 @@ export class SubagentContinuationManager {
   async drainDescendants(parents: readonly Agent[]): Promise<void> {
     const roots = new Set(parents.filter(parent => this.ctx.agents.get(parent.id) === parent))
     if (roots.size === 0) return
+    await this.drainDescendantRoots(roots)
+  }
 
+  /** Drain descendants below exact roots already authorized by their owning Agent scopes. */
+  private async drainDescendantRoots(roots: ReadonlySet<Agent>): Promise<void> {
     // Publish the scoped admission cutoff before the first await. Merge with an
     // earlier call for the same exact root so a converging drain cannot forget
     // descendants whose release is already in flight.
@@ -807,6 +813,38 @@ export class SubagentContinuationManager {
 
     await Promise.all(materializations.map(materialization => materialization.settled))
     await this.disposeRoots(targetRoots, 'scoped activation(s)')
+  }
+
+  /**
+   * Drain one Agent scope's descendants, then clear teardown notices that can
+   * arrive after AgentLoop's initial disposal cancellation. Preserve a lone
+   * drain or re-clear failure; aggregate only when both boundaries fail.
+   */
+  private async drainParentScope(parent: Agent): Promise<void> {
+    const failures: unknown[] = []
+    try {
+      await this.drainDescendantRoots(new Set([parent]))
+    } catch (error: unknown) {
+      failures.push(error)
+    }
+    try {
+      // AgentLoop clears pending work before unwinding the Agent scope. A
+      // descendant can settle during that unwind and inject its non-waking
+      // notice after the first clear, so close the complete window here even
+      // when descendant release failed. The parent is already quiescent.
+      parent.cancel({ kind: 'disposed' })
+    } catch (error: unknown) {
+      failures.push(error)
+    } finally {
+      if (this.ctx.agents.get(parent.id) !== parent) this.closingScopes.delete(parent)
+    }
+    if (failures.length === 1) throw failures[0]
+    if (failures.length > 1) {
+      throw new AggregateError(
+        failures,
+        `subagent parent "${parent.id}" descendant drain and final inbox clear both failed`,
+      )
+    }
   }
 
   /**
@@ -1038,6 +1076,9 @@ export class SubagentContinuationManager {
    */
   private materialize(inputs: MaterializeInputs): Promise<Activation> {
     this.assertAdmitting(inputs.parent)
+    if (this.activations.get(inputs.parent.id) === undefined) {
+      this.installParentDrain(inputs.parent)
+    }
     const settled = Promise.withResolvers<void>()
     const lineage = this.liveLineage(inputs.parent)
     const materialization: Materialization = {
@@ -1172,7 +1213,10 @@ export class SubagentContinuationManager {
    */
   private acquireOwnership(parent: Agent, childId: SessionId): void {
     const parentActivation = this.activations.get(parent.id)
-    if (parentActivation === undefined) return
+    if (parentActivation === undefined) {
+      this.installParentDrain(parent)
+      return
+    }
     if (parentActivation.disposal !== undefined) {
       throw new SubagentError(
         `subagent parent "${parent.id}" is being disposed; the child was not established`,
@@ -1180,6 +1224,15 @@ export class SubagentContinuationManager {
       )
     }
     parentActivation.ownedChildren.add(childId)
+  }
+
+  /** Make a non-continuation parent's Agent scope await its continuable descendant forest. */
+  private installParentDrain(parent: Agent): void {
+    if (this.parentDrainInstalled.has(parent)) return
+    parent.ctx.effect(() => {
+      this.parentDrainInstalled.add(parent)
+      return () => this.drainParentScope(parent)
+    }, `subagents.continuationParent(${parent.id})`)
   }
 
   /** Remove one child from its live owner's set and let that owner re-check settlement. */
