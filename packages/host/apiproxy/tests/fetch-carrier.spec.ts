@@ -768,6 +768,31 @@ describe('envelope observation', () => {
   })
 })
 
+describe('fetch-carrier RPC ids', () => {
+  it('mints fetch-carrier RPC ids without the secure-context randomUUID API', async () => {
+    vi.stubGlobal('crypto', {
+      getRandomValues(bytes: Uint8Array) {
+        return bytes.fill(0xff)
+      },
+    })
+    try {
+      const response = await client().host.describe({})
+      expect(response.rpcId).toBe('ffffffff-ffff-4fff-bfff-ffffffffffff')
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('fails closed when the fetch carrier has no cryptographic random source', async () => {
+    vi.stubGlobal('crypto', {})
+    try {
+      await expect(client().host.describe({})).rejects.toThrow('getRandomValues is not a function')
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+})
+
 describe('resolveBase', () => {
   it('prefers a real location.origin and falls back to the internal authority', async () => {
     class Probe extends AbstractApiClient {
