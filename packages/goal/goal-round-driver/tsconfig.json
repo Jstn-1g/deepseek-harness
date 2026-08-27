@@ -18,13 +18,22 @@
       "path": "../../core/agent"
     },
     {
+      "path": "../../core/scope"
+    },
+    {
       "path": "../goal"
+    },
+    {
+      "path": "../../jobs/jobs"
     },
     {
       "path": "../../llm/llm"
     },
     {
       "path": "../../core/session"
+    },
+    {
+      "path": "../../subagent/subagent"
     },
     {
       "path": "../../runtime-diagnostics/invariants"

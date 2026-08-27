@@ -2470,6 +2470,14 @@ export const EVENT_API: readonly EventApiEntry[] = [
     parameters: [{ name: 'payload', description: '.status - the status just entered (the transition\'s destination). Scope-filtered dispatch (`@deepseek-ai/dsh-scope`): agent-scoped listeners receive only that agent.' }],
   },
   {
+    name: 'agent/step-admission',
+    mode: 'bail',
+    signature: '\'agent/step-admission\'(this: Scoped<Agent>, payload: { agent: Agent; messages: readonly UserMessage[]; turn: number; step: number; signal: AbortSignal }): StepAdmissionDecision',
+    summary: 'Make one final synchronous, read-only admission check after the async `agent/pre-step` waterfall and immediately before `step/start`.',
+    description: 'Make one final synchronous, read-only admission check after the async `agent/pre-step` waterfall and immediately before `step/start`. The loop does not await between this event and the durable step boundary, so a listener can close lifecycle races that land after the waterfall. Return `{ kind: \'reject\' }` to close a no-step blocked turn; `undefined` admits. This seam cannot rewrite messages and listeners must not start async work.',
+    parameters: [{ name: 'payload', description: '.signal - the current turn\'s cancellation signal. Scope-filtered dispatch (`@deepseek-ai/dsh-scope`): agent-scoped listeners receive only that agent.' }],
+  },
+  {
     name: 'agent/turn-stopping',
     mode: 'serial',
     signature: '\'agent/turn-stopping\'(this: Scoped<Agent>, payload: { agent: Agent; turn: number; signal: AbortSignal }): Promise<void> | void',
@@ -4444,6 +4452,10 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   {
     name: 'SpillSource',
     declaration: 'export interface SpillSource {\n    toolName: string;\n    callId: CallId;\n    label: string;\n}',
+  },
+  {
+    name: 'StepAdmissionDecision',
+    declaration: 'export type StepAdmissionDecision = {\n    kind: \'reject\';\n} | undefined;',
   },
   {
     name: 'StorageBackend',

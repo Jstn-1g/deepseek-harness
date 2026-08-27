@@ -553,6 +553,43 @@ describe('agent/pre-step', () => {
   })
 })
 
+describe('agent/step-admission', () => {
+  it('synchronously rejects a prepared proposal before its durable step boundary', async () => {
+    const adapter = new MockAdapter([textResponse('should not run')])
+    const ctx = await harness(adapter)
+    const agent = ctx.agentLoop.create(SessionId('step-admission-reject'), { provider: 'mock', model: 'mock' })
+    const seen: Array<{ turn: number; step: number; text: string; lastEvent: string | undefined }> = []
+    ctx.on('agent/step-admission', ({ agent: subject, messages, turn, step }) => {
+      if (subject !== agent) return
+      seen.push({
+        turn,
+        step,
+        text: messages.flatMap(message => message.content)
+          .filter(block => block.type === 'text')
+          .map(block => block.text)
+          .join('\n'),
+        lastEvent: subject.session.events.at(-1)?.type,
+      })
+      return { kind: 'reject' }
+    })
+
+    send(agent, 'final admission payload')
+    await agent.whenIdle()
+
+    expect(seen).toEqual([{
+      turn: 1,
+      step: 1,
+      text: 'final admission payload',
+      lastEvent: 'agent/inbox/spliced',
+    }])
+    expect(adapter.requests).toHaveLength(0)
+    expect(events(agent).filter(event => event.type === 'step/start')).toHaveLength(0)
+    expect(events(agent).filter(event => event.type === 'user/message')).toHaveLength(0)
+    expect(events(agent).findLast(event => event.type === 'turn/end'))
+      .toMatchObject({ data: { reason: { kind: 'blocked' } } })
+  })
+})
+
 describe('agent/session-start', () => {
   it('fires once with source "startup" for a fresh create, before the first turn', async () => {
     const adapter = new MockAdapter([textResponse('ok')])

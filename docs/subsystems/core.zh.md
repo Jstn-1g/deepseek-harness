@@ -233,6 +233,13 @@ type PreStepDecision =
   | { kind: 'enter'; messages: UserMessage[] }
 ```
 
+`agent/step-admission` 在该 waterfall 结算后同步运行，并且紧邻 `step/start` 之前。它以只读批次接收最终消息，不能改写它们。首个返回 `{ kind: 'reject' }` 的 listener 会关闭一个 blocked 的无步骤轮次；如果所有 listener 都返回 `undefined`，循环会在中间没有 await 的情况下提交步骤：
+
+```ts type-equiv
+/** Synchronous final decision immediately before a prepared step commits. */
+type StepAdmissionDecision = { kind: 'reject' } | undefined
+```
+
 `agent/request-error` 在失败的模型步骤关闭之后、其轮次关闭之前运行。listener 可以在失败轮次的 signal 仍然存活时修复持久状态或 await 策略工作。处理该错误的 listener 返回 `{ kind: 'retry' }` 且不调用 `next()`；默认的 `undefined` 会让失败保持终态。
 
 ```ts type-equiv
@@ -240,7 +247,7 @@ type PreStepDecision =
 type RequestErrorAction = { kind: 'retry' } | undefined
 ```
 
-`agent/pre-step` 是请求推导前唯一的串行监听器链。`agent/turn-stopping` 在轮次没有工具或 steering（中途引导）后续时运行，先于最后一次 steering 排空。
+`agent/pre-step` 是请求推导前唯一的异步监听器链。`agent/step-admission` 是其同步的最终准入边。`agent/turn-stopping` 在轮次没有工具或 steering（中途引导）后续时运行，先于最后一次 steering 排空。
 
 `agent/session-start` 携带 `SessionStartSource`（会话生命周期为何开始；桥接层据此匹配其 SessionStart）：
 
@@ -996,6 +1003,35 @@ Agent status changed (`idle` ⇄ `running`). A waking delivery enters `running` 
 ```
 
 Types: [Scoped](scope.zh.md)
+
+Source: [`packages/core/agent/src/runtime-types.ts`](../../packages/core/agent/src/runtime-types.ts)
+
+<a id="agentstep-admission--bail"></a>
+
+#### `agent/step-admission` — bail
+
+Make one final synchronous, read-only admission check after the async `agent/pre-step` waterfall and immediately before `step/start`. The loop does not await between this event and the durable step boundary, so a listener can close lifecycle races that land after the waterfall. Return `{ kind: 'reject' }` to close a no-step blocked turn; `undefined` admits. This seam cannot rewrite messages and listeners must not start async work.
+
+```ts cordis-catalog
+/**
+ * Make one final synchronous, read-only admission check after the async
+ * `agent/pre-step` waterfall and immediately before `step/start`. The loop
+ * does not await between this event and the durable step boundary, so a
+ * listener can close lifecycle races that land after the waterfall. Return
+ * `{ kind: 'reject' }` to close a no-step blocked turn; `undefined` admits.
+ * This seam cannot rewrite messages and listeners must not start async work.
+ * @param payload.agent - the agent proposing the prepared step.
+ * @param payload.messages - final messages that would enter the step.
+ * @param payload.turn - the turn that would own the step.
+ * @param payload.step - the step about to commit.
+ * @param payload.signal - the current turn's cancellation signal.
+ * Scope-filtered dispatch (`@deepseek-ai/dsh-scope`): agent-scoped listeners receive only that agent.
+ * @mode bail
+ */
+'agent/step-admission'(this: Scoped<Agent>, payload: { agent: Agent; messages: readonly UserMessage[]; turn: number; step: number; signal: AbortSignal }): StepAdmissionDecision
+```
+
+Types: [Scoped](scope.zh.md) · [UserMessage](session.zh.md)
 
 Source: [`packages/core/agent/src/runtime-types.ts`](../../packages/core/agent/src/runtime-types.ts)
 

@@ -10,6 +10,8 @@ The goal domain can retain an objective and the model-facing tools can mutate it
 
 That bridge has concurrency and durability obligations. Human input, cancellation, a goal edit, persistence failure, session restart, plugin unload, and a downstream prompt policy can all race a pending continuation. A naive `goal/changed -> agent.followup()` listener can admit obsolete work, run alongside a human prompt, spend beyond the cap, or restart from replay without new authority.
 
+A parent can also become idle while an accepted subagent activation remains live. [Discussion #4715](https://github.com/deepseek-ai/deepseek-harness/discussions/4715) records the resulting goal-round busy loop. One-shot subagents have a Jobs-owned envelope around that activation, so this decision observes that narrow envelope as well. [Discussion #4664](https://github.com/deepseek-ai/deepseek-harness/discussions/4664) remains the separate companion question for arbitrary detached Jobs.
+
 ## Decision
 
 `@deepseek-ai/dsh-goal-round-driver` in `packages/goal/goal-round-driver/` is a policy plugin over `ctx.goals`, the public `Agent` interface, and durable session events. It imports no concrete agent-loop implementation. For each exact live `Agent`, it owns process-local scheduling state and may reserve at most one automatic round.
@@ -22,7 +24,7 @@ The plugin has no configuration. `maxGoalRounds` is resolved and persisted by `d
 
 When an agent is idle, has no competing queued work, and its current goal is `active` plus `armed`, the driver checkpoints pending goal mutations and rechecks every predicate after the await. If `roundsStarted` already equals `maxGoalRounds`, it records `blocked` with code `round-limit`. Otherwise it reserves the exact identity `{ goalId, revision, round: roundsStarted + 1 }` and the complete rendered prompt before calling `Agent.followup()` with `GoalMessageSource`. The prompt JSON-quotes the objective so multiline or tag-like text remains an unambiguous data value inside the familiar frame.
 
-The `agent/pre-step` waterfall is the entry fence. A positive goal source enters only when it exactly matches the driver's pending identity and content, the live goal still has that id and revision, activation remains armed, and the round is still the next number. The plugin checks once before delegating and again after downstream listeners return. This second check prevents an async listener from editing or pausing the goal while still entering the old prompt.
+The `agent/pre-step` waterfall is the asynchronous entry fence. A positive goal source enters only when it exactly matches the driver's pending identity and content, the live goal still has that id and revision, activation remains armed, and the round is still the next number. The plugin checks once before delegating and again after downstream listeners return. This second check prevents an async listener from editing or pausing the goal while still entering the old prompt. The generic synchronous `agent/step-admission` seam rechecks the same reservation after the waterfall's final Promise continuation and immediately before `step/start`, with no await between the check and commit.
 
 Only the resulting `user/message` is an entered round and advances the goal fold. A stale reservation closes a blocked no-step turn; the driver marks it stale and does not charge the round. A downstream policy rejection that is not caused by staleness blocks the goal rather than retrying around policy.
 
@@ -31,6 +33,14 @@ Only the resulting `user/message` is an entered round and advances the goal fold
 The reserved `MessageId` distinguishes the driver's complete record from every other prompt. Ordinary work already queued before a reservation prevents scheduling. Ordinary work queued while an automatic prompt is pending makes that reservation stale, so a mixed claimed batch rejects the automatic proposal. Ordinary work arriving after the goal round entered remains queued for its own next turn; continuation is reconsidered only when the agent later becomes idle.
 
 A goal mutation during a round advances its durable revision. Settlement of the older revision cannot overwrite that mutation. The driver discards the old attempt outcome, reads the new projection, and continues only if the new revision is still active and armed. This makes model-recorded completion, pause, block, and edit authoritative over the physical turn's later close reason.
+
+### Delegated-child races
+
+Each exact live parent `Agent` owns a set of observed subagent activation epochs keyed by `SubagentRunId`. A parent-scoped `subagent/start` blocks reservation while any epoch remains active. The same predicate is rechecked after the durability await, on both sides of the `agent/pre-step` waterfall, and at the final synchronous `agent/step-admission` boundary. This closes both the ordinary async-listener race and the Promise-microtask landing window between the post-waterfall decision and durable step commit.
+
+The activation epoch alone does not cover one-shot ownership. A `kind: 'subagent'` Job is already `running` while an async provider is still starting, and remains `running` or `stopping` while `settleRun()` awaits `run.dispose()`. When the optional Jobs service is present, the driver therefore also fences on that envelope only when `ownerSession` exactly matches the parent. Readiness, both pre-step checks, and final step admission re-read the live registry, covering pre-start, checkpoint, and disposal races even if Jobs hot-loads after the driver.
+
+`subagent/end` removes only its matching epoch and never requests a driver pass: one-shot lifecycle publication can precede resource settlement. Continuable settlement and foreground callers already own their parent wake. For Jobs, only the final exact-owner subagent Job transition from active to inactive schedules one deferred, coalesced pass. The deferral lets default completion delivery queue its parent notice first, while quiet delivery leaves the injected notice for the goal wake to consume. Duplicate and unknown ends, unowned or non-subagent Jobs, unrelated parents, and late events from retired `Agent` lifecycles are inert. A settled continuable child also does not block merely because its session remains discoverable.
 
 ### Settlement
 
@@ -61,13 +71,15 @@ Broad cancellation clears pending inbox work and aborts the active loop phase. T
 
 `GoalService.disarm(agent)` removes only process-local activation. It writes no session event, changes no revision, and emits no goal mutation. The driver calls it while loading over existing agents, on durability uncertainty, and before teardown; a later `resume` is the durable activation edge visible to the model.
 
-The driver's event listeners and quiescent close are nested in one ordered Cordis effect. Cordis unloads sibling effects concurrently, so separate listener and cleanup registrations could remove the prompt fence while an async disposer was still draining. The composite effect first closes admission, disarms goals, cancels an admitted attempt, and awaits both agent and driver quiescence; only then does it unregister its listeners.
+The driver's event listeners and quiescent close are nested in one ordered Cordis effect. Cordis unloads sibling effects concurrently, so separate listener and cleanup registrations could remove the prompt fence while an async disposer was still draining. The composite effect first closes admission, disarms goals, cancels an admitted attempt, and awaits both agent and driver quiescence; only then does it unregister its listeners. Agent-scope admission remains open during normal `PENDING`, `LOADING`, and `ACTIVE` creation states, and closes for `FAILED`, `UNLOADING`, and `DISPOSED`, so owner cleanup cannot turn its final Job settlement notification into a new round.
 
 An inbox acceptance can win the microtask race immediately before plugin unload begins. In that case the turn and even its first request may start and the round remains durably charged; once unload starts, cancellation aborts it, no following round is scheduled, and the goal remains active but disarmed. Pretending that already-observed admission never happened would corrupt replay accounting.
 
 ## Testing
 
-The unit suite uses the real agent loop and session service with only the model scripted. It covers exact sequential admission and cap enforcement, load/resume inertness, every outcome classification, rate limiting, request errors, max tokens, downstream prompt veto, pre-admission and in-flight cancellation, unrelated-human cancellation, failed-pause fallback, human-input ordering, queued and downstream revision races, forged goal attribution, failed mutation and turn checkpoints including a later one-shot injection, scheduler and custom-agent failures, session-start reset, exact lifecycle retirement, and queued/running plugin teardown. The new driver source has per-file 100% statement, branch, function, and line coverage.
+The unit suite uses the real agent loop, session service, subagent lifecycle publisher, local Jobs registry, and Jobs completion controller with only the model scripted. It covers exact sequential admission and cap enforcement, load/resume inertness, every outcome classification, rate limiting, request errors, max tokens, downstream prompt veto, pre-admission and in-flight cancellation, unrelated-human cancellation, failed-pause fallback, human-input ordering, queued and downstream revision races, forged goal attribution, failed mutation and turn checkpoints including a later one-shot injection, parent-scoped subagent overlap, duplicate and unknown ends, pre-idle, checkpoint, pre-step, and post-waterfall start races, retired-parent replacement, slow async provider startup, delayed disposal, stopping Jobs, default and quiet completion delivery, unowned subagent-kind Jobs, owner teardown during terminal Job notification, operation without Jobs, scheduler and custom-agent failures, session-start reset, exact lifecycle retirement, and queued/running plugin teardown. The driver source has per-file 100% statement, branch, function, and line coverage.
+
+A focused keyless Loader/app-process regression mounts the shipped automation spine, goal driver, subagent tool, local Jobs registry, ToolJobs completion delivery, JSONL persistence, checkpoint policy, and scripted adapter/provider through `cordis.yml`. Separate startup, result, and disposal delays prove that an armed goal never requests alongside its active child and wakes exactly once only after child disposal. The same test runs against both source and built-package resolution.
 
 A keyless ACP snapshot mounts the shipped automation app with the real goal domain, goal tools, goal driver, agent loop, persistence, and replay adapter through `cordis.yml`. One human-originated turn creates and inspects a two-round goal, the first automatic turn stops normally, and ACP cancellation of a deliberately stalled second round records a durable pause. The normalized wire transcript and external JSONL assertions prove one session, round sources `1, 2`, the lifecycle mutation, and exact replay accounting without using `echo-agent` as an application surrogate.
 
@@ -81,12 +93,14 @@ The core cancellation test proves notification order and containment: observers 
 - **Retry provider or persistence errors automatically** — rejected because retry policy spends resources and needs explicit authority; stopped phases plus later human resume are simpler and observable.
 - **Fork conversation history or spawn a fresh agent for every round** — rejected for this package because the goal is explicitly same-session work. Fresh-agent Ralph execution remains a separate workflow plugin built from subagent and workflow primitives.
 - **Reuse every session turn as the round counter** — rejected because human clarification and unrelated work share the session but not the automatic-work budget.
+- **Treat every background Job as a subagent activation** — rejected because arbitrary Jobs do not necessarily gate a goal. The accepted narrow integration reads the Jobs lifecycle directly and recognizes only an exact-owner `kind: 'subagent'` envelope; generic Jobs remain in the separate scope of Discussion #4664.
 
 ## Consequences
 
-- Goal continuation remains a removable plugin and the concrete loop gains only a generic observe-before-cancel notification.
+- Goal continuation remains a removable plugin. The concrete loop remains policy-neutral and exposes only generic lifecycle seams, including observe-before-cancel and the final synchronous step-admission check.
 - Replay can reconstruct every admitted round from its exact goal source and prompt; rejected reservations cannot create phantom budget use.
 - Human messages and lifecycle mutations win documented races without corrupting the revision or counter.
+- Goal continuation waits for observed exact-parent subagent activation epochs and exact-owner one-shot subagent Job settlement without blocking on unowned, unrelated, generic, or already-settled work.
 - Resume and fork remain inert until semantic human intent causes the model to record a resume mutation.
 - Conservative failure mapping can require manual continuation after transient failures, but it never hides an automatic retry.
 
@@ -94,6 +108,7 @@ The core cancellation test proves notification order and containment: observers 
 
 - Completion evidence and semantic blocker equivalence remain model judgments. An independent evaluator, completion certificate, or verifier-driven stop policy is deferred to a separate policy plugin.
 - This package does not provide Ralph-style fresh-agent attempts, context reset, cross-round evaluator feedback, or workflow-level parallelism; those belong to the separate Ralph workflow tool.
+- Arbitrary detached Jobs do not suppress goal continuation. Only the one-shot subagent Job envelope is coupled here; a generic Jobs-aware policy remains deferred to Discussion #4664.
 - Cordis unload begins asynchronously. An already accepted inbox item may enter one charged round and start one request before teardown cancellation takes effect; the closing drain prevents every subsequent round.
 - `maxGoalRounds` is only an admitted-round limit. Token, currency, wall-clock, and provider-usage budgets require independent policy.
 - A custom `Agent` implementation must produce the documented session events, status edges, cancel notification, and quiescence semantics; structural TypeScript compatibility alone cannot verify runtime ordering.

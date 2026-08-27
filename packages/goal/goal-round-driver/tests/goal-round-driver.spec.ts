@@ -6,10 +6,16 @@ import AgentLoop from '@deepseek-ai/dsh-agent-loop'
 import { mountAgentLoopTestDependencies } from '@deepseek-ai/dsh-agent-loop-testkit'
 import GoalService, { GoalId } from '@deepseek-ai/dsh-goal'
 import type { GoalView } from '@deepseek-ai/dsh-goal'
+import type { JobId, JobOutcome } from '@deepseek-ai/dsh-jobs'
+import LocalJobRegistry from '@deepseek-ai/dsh-jobs-local'
 import { createUserMessage, LlmAdapter, LlmError  } from '@deepseek-ai/dsh-llm'
 import type { GenerateOptions, StreamChunk } from '@deepseek-ai/dsh-llm'
+import { scopeTarget } from '@deepseek-ai/dsh-scope'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import type { UserMessage } from '@deepseek-ai/dsh-session'
+import SubagentRuntime, { settleRun, SubagentRunId } from '@deepseek-ai/dsh-subagent'
+import type { SubagentCapabilities, SubagentProvider, SubagentResult, SubagentRun } from '@deepseek-ai/dsh-subagent'
+import * as ToolJobs from '@deepseek-ai/dsh-tool-jobs'
 import * as goalSession from '../src/index.ts'
 
 type ScriptEntry = StreamChunk[] | Error | 'hang' | ((options: GenerateOptions) => StreamChunk[])
@@ -142,6 +148,98 @@ async function waitForRequests(adapter: ScriptedAdapter, count: number): Promise
   })
 }
 
+/** Mount the real lifecycle publisher used by subagent providers. */
+async function mountSubagents(test: Harness): Promise<void> {
+  await test.ctx.plugin(SubagentRuntime)
+}
+
+/** One-shot provider capability surface used by lifecycle/Jobs integration tests. */
+const NO_SUBAGENT_CAPABILITIES: SubagentCapabilities = {
+  outputSchema: false,
+  depthLimit: false,
+  toolFilter: false,
+  persona: false,
+}
+
+/** Register a real one-shot provider whose run boundaries the test controls. */
+function registerSubagentProvider(
+  ctx: Context,
+  name: string,
+  start: SubagentProvider['start'],
+): void {
+  ctx.subagents.registerProvider({
+    name,
+    capabilities: NO_SUBAGENT_CAPABILITIES,
+    inheritsParentContext: false,
+    start,
+  })
+}
+
+/** Mount the optional Jobs envelope and its real parent-notice controller. */
+async function mountSubagentJobs(
+  test: Harness,
+  completionDelivery: ToolJobs.CompletionDelivery = 'wakeup',
+): Promise<void> {
+  await mountSubagents(test)
+  await test.ctx.plugin(LocalJobRegistry)
+  await test.ctx.plugin(ToolJobs, { completionDelivery })
+}
+
+/** Start the same one-shot Jobs envelope used by the model-facing subagent tool. */
+function startSubagentJob(test: Harness, provider: string, label: string): JobId {
+  const controller = new AbortController()
+  return test.ctx.jobs.start({
+    kind: 'subagent',
+    label,
+    owner: test.agent,
+    run: () => {
+      const starting = test.ctx.subagents.start(provider, {
+        prompt: [{ type: 'text', text: label }],
+        parent: test.agent,
+        signal: controller.signal,
+      })
+      return {
+        cancel: (reason?: string) => { controller.abort(reason ?? 'test cancellation') },
+        done: starting.then(
+          run => settleRun(run),
+          (error: unknown): JobOutcome => ({ status: 'failed', detail: String(error) }),
+        ),
+      }
+    },
+  })
+}
+
+/** Publish one parent-scoped subagent activation edge. */
+function emitSubagentStart(ctx: Context, parent: object | undefined, id: string): void {
+  ctx.emit(scopeTarget(ctx.subagents, parent), 'subagent/start', {
+    runId: SubagentRunId(id),
+    provider: 'mock',
+    id: SessionId(`child-${id}`),
+    local: false,
+  })
+}
+
+/** Publish the matching parent-scoped terminal edge. */
+function emitSubagentEnd(ctx: Context, parent: Agent, id: string): void {
+  ctx.emit(scopeTarget(ctx.subagents, parent), 'subagent/end', {
+    runId: SubagentRunId(id),
+    provider: 'mock',
+    id: SessionId(`child-${id}`),
+    local: false,
+    stopReason: 'completed',
+  })
+}
+
+/** Let queued driver, agent-loop, and persistence microtasks settle. */
+async function settleScheduling(): Promise<void> {
+  await new Promise<void>((resolve) => { setImmediate(resolve) })
+}
+
+/** Model the producer-owned settlement wake after a synthetic lifecycle edge. */
+function wakeParent(agent: Agent, text: string): void {
+  agent.followup(createUserMessage({ content: [{ type: 'text', text }], source: { kind: 'user' } }))
+}
+
 describe('goal-round outcome policy', () => {
   it('renders the objective, round budget, authority boundary, and completion protocol', () => {
     const goal: GoalView = {
@@ -207,6 +305,474 @@ describe('same-session goal driving', () => {
     expect(rounds).toEqual([1, 2])
     expect(requestText(test.adapter.requests[0]!)).toContain('Round: 1/2')
     expect(requestText(test.adapter.requests[1]!)).toContain('Round: 2/2')
+  })
+
+  it('waits for every active child before admitting the next goal round', async () => {
+    const test = await harness([textResponse('ordinary wake'), textResponse('after children settle')])
+    await mountSubagents(test)
+    expect(test.ctx.get('jobs')).toBeUndefined()
+    emitSubagentStart(test.ctx, test.agent, 'run-a')
+    emitSubagentStart(test.ctx, test.agent, 'run-b')
+    test.ctx.goals.create(test.agent, { objective: 'wait for delegated work', maxGoalRounds: 1 })
+    await settleScheduling()
+
+    expect(test.ctx.goals.get(test.agent)).toMatchObject({ roundsStarted: 0, phase: 'active' })
+    expect(test.adapter.requests).toHaveLength(0)
+
+    emitSubagentEnd(test.ctx, test.agent, 'unknown-run')
+    emitSubagentEnd(test.ctx, test.agent, 'run-a')
+    emitSubagentEnd(test.ctx, test.agent, 'run-a')
+    await settleScheduling()
+    expect(test.adapter.requests).toHaveLength(0)
+
+    emitSubagentEnd(test.ctx, test.agent, 'run-b')
+    emitSubagentEnd(test.ctx, test.agent, 'run-b')
+    await settleScheduling()
+    expect(test.adapter.requests).toHaveLength(0)
+
+    // The lifecycle edge clears the fence but does not manufacture a wake. A
+    // foreground caller's own parent turn, or a continuable/Jobs settlement
+    // notice, owns that scheduling boundary.
+    test.agent.followup(createUserMessage({
+      content: [{ type: 'text', text: 'ordinary parent wake' }],
+      source: { kind: 'user' },
+    }))
+    const final = await waitForGoal(test.ctx, test.agent, goal => goal?.phase === 'blocked')
+    expect(final).toMatchObject({ roundsStarted: 1 })
+    expect(test.adapter.requests).toHaveLength(2)
+  })
+
+  it('blocks a goal during the Jobs envelope before a slow provider publishes subagent/start', async () => {
+    const test = await harness([textResponse('job notice'), textResponse('goal after delayed start')])
+    await mountSubagentJobs(test)
+    const providerReady = Promise.withResolvers<SubagentRun>()
+    const result = Promise.withResolvers<SubagentResult>()
+    const run: SubagentRun = {
+      id: SessionId('delayed-start-child'),
+      localAgent: undefined,
+      result: result.promise,
+      async dispose() {},
+    }
+    registerSubagentProvider(test.ctx, 'delayed-start', () => providerReady.promise)
+
+    const started = Promise.withResolvers<undefined>()
+    test.ctx.on('subagent/start', (info) => {
+      if (info.provider === 'delayed-start') started.resolve(undefined)
+    })
+    const id = startSubagentJob(test, 'delayed-start', 'wait through provider startup')
+    expect(test.ctx.jobs.get(id, test.agent)).toMatchObject({ status: 'running', kind: 'subagent' })
+    try {
+      test.ctx.goals.create(test.agent, { objective: 'wait for startup and settlement', maxGoalRounds: 1 })
+      await settleScheduling()
+
+      expect(test.adapter.requests).toHaveLength(0)
+
+      providerReady.resolve(run)
+      await started.promise
+      await settleScheduling()
+      expect(test.adapter.requests).toHaveLength(0)
+
+      result.resolve({ output: [{ type: 'text', text: 'child result' }], stopReason: 'completed' })
+      const final = await waitForGoal(test.ctx, test.agent, goal => goal?.phase === 'blocked')
+      expect(final).toMatchObject({ roundsStarted: 1 })
+      expect(test.adapter.requests).toHaveLength(2)
+      expect(requestText(test.adapter.requests[0]!)).toContain('background job')
+      expect(requestText(test.adapter.requests[0]!)).not.toContain('<goal_round>')
+      expect(requestText(test.adapter.requests[1]!)).toContain('<goal_round>')
+    } finally {
+      providerReady.resolve(run)
+      result.resolve({ output: [], stopReason: 'aborted' })
+    }
+  })
+
+  it('waits for one-shot disposal and the default Jobs notice before driving once', async () => {
+    const test = await harness([textResponse('job notice handled'), textResponse('goal after disposal')])
+    await mountSubagentJobs(test)
+    const result = Promise.withResolvers<SubagentResult>()
+    const disposal = Promise.withResolvers<undefined>()
+    registerSubagentProvider(test.ctx, 'delayed-disposal', async () => ({
+      id: SessionId('delayed-disposal-child'),
+      localAgent: undefined,
+      result: result.promise,
+      dispose: () => disposal.promise,
+    }))
+    const ended = Promise.withResolvers<undefined>()
+    test.ctx.on('subagent/end', (info) => {
+      if (info.provider === 'delayed-disposal') ended.resolve(undefined)
+    })
+
+    const id = startSubagentJob(test, 'delayed-disposal', 'wait through disposal')
+    test.ctx.goals.create(test.agent, { objective: 'consume the settled child result', maxGoalRounds: 1 })
+    await settleScheduling()
+    expect(test.adapter.requests).toHaveLength(0)
+
+    try {
+      result.resolve({ output: [{ type: 'text', text: 'child result' }], stopReason: 'completed' })
+      await ended.promise
+      await settleScheduling()
+
+      expect(test.ctx.jobs.get(id, test.agent)).toMatchObject({ status: 'running' })
+      expect(test.adapter.requests).toHaveLength(0)
+    } finally {
+      disposal.resolve(undefined)
+    }
+
+    const final = await waitForGoal(test.ctx, test.agent, goal => goal?.phase === 'blocked')
+    expect(final).toMatchObject({ roundsStarted: 1 })
+    expect(test.ctx.jobs.get(id, test.agent)).toMatchObject({ status: 'completed' })
+    expect(test.adapter.requests).toHaveLength(2)
+    expect(requestText(test.adapter.requests[0]!)).toContain('background job')
+    expect(requestText(test.adapter.requests[0]!)).not.toContain('<goal_round>')
+    expect(requestText(test.adapter.requests[1]!)).toContain('<goal_round>')
+    await settleScheduling()
+    expect(test.adapter.requests).toHaveLength(2)
+  })
+
+  it('uses the final subagent Job transition to wake quiet completion exactly once', async () => {
+    const test = await harness([textResponse('quiet notice and goal handled')])
+    await mountSubagentJobs(test, 'quiet')
+    const result = Promise.withResolvers<SubagentResult>()
+    registerSubagentProvider(test.ctx, 'quiet-job', async () => ({
+      id: SessionId('quiet-job-child'),
+      localAgent: undefined,
+      result: result.promise,
+      async dispose() {},
+    }))
+
+    const id = startSubagentJob(test, 'quiet-job', 'wake from quiet completion')
+    test.ctx.goals.create(test.agent, { objective: 'continue after quiet completion', maxGoalRounds: 1 })
+    await settleScheduling()
+    expect(test.adapter.requests).toHaveLength(0)
+
+    result.resolve({ output: [{ type: 'text', text: 'quiet child result' }], stopReason: 'completed' })
+    const final = await waitForGoal(test.ctx, test.agent, goal => goal?.phase === 'blocked')
+    expect(final).toMatchObject({ roundsStarted: 1 })
+    expect(test.ctx.jobs.get(id, test.agent)).toMatchObject({ status: 'completed' })
+    expect(test.adapter.requests).toHaveLength(1)
+    expect(requestText(test.adapter.requests[0]!)).toContain('background job')
+    expect(requestText(test.adapter.requests[0]!)).toContain('<goal_round>')
+    await settleScheduling()
+    expect(test.adapter.requests).toHaveLength(1)
+  })
+
+  it('keeps a stopping subagent Job fenced until its producer releases', async () => {
+    const test = await harness([textResponse('goal after stopped child releases')])
+    await mountSubagentJobs(test)
+    const result = Promise.withResolvers<SubagentResult>()
+    const disposal = Promise.withResolvers<undefined>()
+    registerSubagentProvider(test.ctx, 'stopping-job', async () => ({
+      id: SessionId('stopping-job-child'),
+      localAgent: undefined,
+      result: result.promise,
+      dispose: () => disposal.promise,
+    }))
+    const started = Promise.withResolvers<undefined>()
+    const ended = Promise.withResolvers<undefined>()
+    test.ctx.on('subagent/start', (info) => {
+      if (info.provider === 'stopping-job') started.resolve(undefined)
+    })
+    test.ctx.on('subagent/end', (info) => {
+      if (info.provider === 'stopping-job') ended.resolve(undefined)
+    })
+
+    const id = startSubagentJob(test, 'stopping-job', 'wait through stopping cleanup')
+    await started.promise
+    expect(test.ctx.jobs.kill(id, test.agent, 'stop after current child work')).toBe('requested')
+    expect(test.ctx.jobs.get(id, test.agent)).toMatchObject({ status: 'stopping', reported: true })
+    test.ctx.goals.create(test.agent, { objective: 'continue only after stopped cleanup', maxGoalRounds: 1 })
+    await settleScheduling()
+    expect(test.adapter.requests).toHaveLength(0)
+
+    try {
+      result.resolve({ output: [], stopReason: 'aborted' })
+      await ended.promise
+      await settleScheduling()
+      expect(test.ctx.jobs.get(id, test.agent)).toMatchObject({ status: 'stopping' })
+      expect(test.adapter.requests).toHaveLength(0)
+    } finally {
+      disposal.resolve(undefined)
+    }
+
+    const final = await waitForGoal(test.ctx, test.agent, goal => goal?.phase === 'blocked')
+    expect(final).toMatchObject({ roundsStarted: 1 })
+    expect(test.ctx.jobs.get(id, test.agent)).toMatchObject({ status: 'killed' })
+    expect(test.adapter.requests).toHaveLength(1)
+    expect(requestText(test.adapter.requests[0]!)).toContain('<goal_round>')
+  })
+
+  it('does not let an unowned subagent-kind Job block a parent goal', async () => {
+    const test = await harness([textResponse('unowned work is unrelated')])
+    await mountSubagentJobs(test)
+    const done = Promise.withResolvers<JobOutcome>()
+    const id = test.ctx.jobs.start({
+      kind: 'subagent',
+      label: 'unowned host work',
+      run: () => ({ cancel: () => {}, done: done.promise }),
+    })
+
+    try {
+      test.ctx.goals.create(test.agent, { objective: 'ignore unowned work', maxGoalRounds: 1 })
+      const final = await waitForGoal(test.ctx, test.agent, goal => goal?.phase === 'blocked')
+      expect(final).toMatchObject({ roundsStarted: 1 })
+      expect(test.adapter.requests).toHaveLength(1)
+    } finally {
+      done.resolve({ status: 'completed' })
+      await test.ctx.jobs.wait(id, 1_000)
+    }
+  })
+
+  it('does not wake an armed goal while its owner lifecycle is disposing', async () => {
+    const test = await harness([textResponse('disposed owner must not run')])
+    await mountSubagentJobs(test)
+    const handle = await test.ctx.agents.create({
+      sessionId: SessionId('goal-session-disposing-job-owner'),
+      agentOptions: { provider: 'mock', model: 'mock' },
+    })
+    const done = Promise.withResolvers<JobOutcome>()
+    let cancelCount = 0
+    const id = test.ctx.jobs.start({
+      kind: 'subagent',
+      label: 'owned child held until teardown',
+      owner: handle.agent,
+      run: () => ({
+        cancel: () => {
+          cancelCount += 1
+          done.resolve({ status: 'killed', detail: 'owner disposed' })
+        },
+        done: done.promise,
+      }),
+    })
+    test.ctx.goals.create(handle.agent, {
+      objective: 'never continue while this owner is being destroyed',
+      maxGoalRounds: 1,
+    })
+    await settleScheduling()
+    expect(test.ctx.jobs.get(id, handle.agent)).toMatchObject({ status: 'running' })
+    expect(test.adapter.requests).toHaveLength(0)
+
+    await handle.dispose()
+    await settleScheduling()
+
+    expect(cancelCount).toBe(1)
+    expect(test.ctx.agents.get(handle.agent.id)).toBeUndefined()
+    expect(() => test.ctx.jobs.get(id, handle.agent)).toThrow('unknown job')
+    expect(test.adapter.requests).toHaveLength(0)
+  })
+
+  it('preserves foreground one-shot scheduling when no Jobs service is composed', async () => {
+    const test = await harness([textResponse('foreground caller wake'), textResponse('goal after foreground child')])
+    await mountSubagents(test)
+    expect(test.ctx.get('jobs')).toBeUndefined()
+    const result = Promise.withResolvers<SubagentResult>()
+    let disposeCount = 0
+    registerSubagentProvider(test.ctx, 'foreground-no-jobs', async () => ({
+      id: SessionId('foreground-no-jobs-child'),
+      localAgent: undefined,
+      result: result.promise,
+      async dispose() { disposeCount += 1 },
+    }))
+    const run = await test.ctx.subagents.start('foreground-no-jobs', {
+      prompt: [{ type: 'text', text: 'foreground child work' }],
+      parent: test.agent,
+      signal: new AbortController().signal,
+    })
+    test.ctx.goals.create(test.agent, { objective: 'continue after foreground caller', maxGoalRounds: 1 })
+    await settleScheduling()
+    expect(test.adapter.requests).toHaveLength(0)
+
+    result.resolve({ output: [{ type: 'text', text: 'foreground result' }], stopReason: 'completed' })
+    await settleRun(run)
+    await settleScheduling()
+    expect(disposeCount).toBe(1)
+    expect(test.adapter.requests).toHaveLength(0)
+
+    wakeParent(test.agent, 'foreground caller consumed the child result')
+    const final = await waitForGoal(test.ctx, test.agent, goal => goal?.phase === 'blocked')
+    expect(final).toMatchObject({ roundsStarted: 1 })
+    expect(test.adapter.requests).toHaveLength(2)
+  })
+
+  it('keeps an active child fenced when its parent transitions to idle', async () => {
+    const test = await harness([
+      textResponse('ordinary turn'),
+      textResponse('settlement wake'),
+      textResponse('goal after child'),
+    ])
+    await mountSubagents(test)
+    let releaseOrdinaryStep: (() => void) | undefined
+    test.ctx.on('agent/pre-step', async ({ messages }, next) => {
+      if (releaseOrdinaryStep === undefined && messages.some(message => message.source.kind === 'user')) {
+        await new Promise<void>((resolve) => { releaseOrdinaryStep = resolve })
+      }
+      return next()
+    })
+    test.agent.followup(createUserMessage({ content: [{ type: 'text', text: 'ordinary parent work' }], source: { kind: 'user' } }))
+    await vi.waitFor(() => { expect(releaseOrdinaryStep).toBeDefined() })
+
+    emitSubagentStart(test.ctx, test.agent, 'before-parent-idle')
+    test.ctx.goals.create(test.agent, { objective: 'wait across the idle edge', maxGoalRounds: 1 })
+    releaseOrdinaryStep?.()
+    await waitForRequests(test.adapter, 1)
+    await test.agent.whenIdle()
+    await settleScheduling()
+
+    expect(test.ctx.goals.get(test.agent)).toMatchObject({ roundsStarted: 0, phase: 'active' })
+    expect(test.adapter.requests).toHaveLength(1)
+
+    emitSubagentEnd(test.ctx, test.agent, 'before-parent-idle')
+    wakeParent(test.agent, 'child settlement is now available')
+    await waitForGoal(test.ctx, test.agent, goal => goal?.phase === 'blocked')
+    expect(test.adapter.requests).toHaveLength(3)
+  })
+
+  it('does not let another parent child block this agent goal round', async () => {
+    const test = await harness([textResponse('unrelated child does not block')])
+    await mountSubagents(test)
+    const unrelated = await test.ctx.agents.create({
+      sessionId: SessionId('goal-session-unrelated-parent'),
+      agentOptions: { provider: 'mock', model: 'mock' },
+    })
+    emitSubagentStart(test.ctx, unrelated.agent, 'same-run-name')
+    test.ctx.goals.create(test.agent, { objective: 'continue independently', maxGoalRounds: 1 })
+
+    const final = await waitForGoal(test.ctx, test.agent, goal => goal?.phase === 'blocked')
+    expect(final).toMatchObject({ roundsStarted: 1 })
+    expect(test.adapter.requests).toHaveLength(1)
+
+    emitSubagentEnd(test.ctx, unrelated.agent, 'same-run-name')
+    await unrelated.dispose()
+  })
+
+  it('ignores subagent starts without an exact live parent carrier', async () => {
+    const test = await harness([textResponse('invalid carriers do not block')])
+    await mountSubagents(test)
+    emitSubagentStart(test.ctx, undefined, 'unscoped-run')
+    emitSubagentStart(test.ctx, {}, 'unknown-parent-run')
+    test.ctx.goals.create(test.agent, { objective: 'ignore invalid lifecycle carriers', maxGoalRounds: 1 })
+
+    const final = await waitForGoal(test.ctx, test.agent, goal => goal?.phase === 'blocked')
+    expect(final).toMatchObject({ roundsStarted: 1 })
+    expect(test.adapter.requests).toHaveLength(1)
+  })
+
+  it('rechecks child activity after an awaited durability checkpoint', async () => {
+    const test = await harness([textResponse('settlement wake'), textResponse('after checkpoint child')])
+    await mountSubagents(test)
+    let markCheckpointEntered: (() => void) | undefined
+    let releaseCheckpoint: (() => void) | undefined
+    const checkpointEntered = new Promise<void>((resolve) => { markCheckpointEntered = resolve })
+    const checkpointRelease = new Promise<void>((resolve) => { releaseCheckpoint = resolve })
+    let held = false
+    test.ctx.on('session/flush', (session) => {
+      if (session !== test.agent.session || held) return
+      held = true
+      markCheckpointEntered?.()
+      return checkpointRelease
+    })
+
+    test.ctx.goals.create(test.agent, { objective: 'fence checkpoint race', maxGoalRounds: 1 })
+    await checkpointEntered
+    emitSubagentStart(test.ctx, test.agent, 'checkpoint-race')
+    releaseCheckpoint?.()
+    await settleScheduling()
+
+    expect(test.adapter.requests).toHaveLength(0)
+    expect(test.ctx.goals.get(test.agent)).toMatchObject({ roundsStarted: 0, phase: 'active' })
+
+    emitSubagentEnd(test.ctx, test.agent, 'checkpoint-race')
+    wakeParent(test.agent, 'checkpoint child settled')
+    await waitForGoal(test.ctx, test.agent, goal => goal?.phase === 'blocked')
+    expect(test.adapter.requests).toHaveLength(2)
+  })
+
+  it('rejects a reservation when a child starts during downstream pre-step work', async () => {
+    const test = await harness([textResponse('settlement wake'), textResponse('after pre-step child')])
+    await mountSubagents(test)
+    let started = false
+    test.ctx.on('agent/pre-step', ({ messages }, next) => {
+      if (!started && messages.some(message => message.source.kind === 'goal' && message.source.round > 0)) {
+        started = true
+        emitSubagentStart(test.ctx, test.agent, 'pre-step-race')
+      }
+      return next()
+    })
+
+    test.ctx.goals.create(test.agent, { objective: 'fence pre-step race', maxGoalRounds: 1 })
+    await vi.waitFor(() => { expect(started).toBe(true) })
+    await test.agent.whenIdle()
+    await settleScheduling()
+
+    expect(test.adapter.requests).toHaveLength(0)
+    expect(test.ctx.goals.get(test.agent)).toMatchObject({ roundsStarted: 0, phase: 'active' })
+
+    emitSubagentEnd(test.ctx, test.agent, 'pre-step-race')
+    wakeParent(test.agent, 'pre-step child settled')
+    await waitForGoal(test.ctx, test.agent, goal => goal?.phase === 'blocked')
+    expect(test.adapter.requests).toHaveLength(2)
+  })
+
+  it('rejects a reservation when a child starts after the pre-step waterfall resolves', async () => {
+    const test = await harness([textResponse('settlement wake'), textResponse('after waterfall child')])
+    await mountSubagents(test)
+    let started = false
+    test.ctx.on('agent/pre-step', ({ messages }, next) => {
+      if (started || !messages.some(message => message.source.kind === 'goal' && message.source.round > 0)) {
+        return next()
+      }
+      return new Promise<PreStepDecision>((resolve, reject) => {
+        void next().then((decision) => {
+          // Resolving queues the driver's post-waterfall continuation first.
+          // This child edge then lands after that check but before AgentLoop's
+          // await continuation can commit the durable step boundary.
+          resolve(decision)
+          queueMicrotask(() => {
+            started = true
+            emitSubagentStart(test.ctx, test.agent, 'post-waterfall-race')
+          })
+        }, reject)
+      })
+    })
+
+    test.ctx.goals.create(test.agent, { objective: 'fence post-waterfall race', maxGoalRounds: 1 })
+    await vi.waitFor(() => { expect(started).toBe(true) })
+    await test.agent.whenIdle()
+    await settleScheduling()
+
+    expect(test.adapter.requests).toHaveLength(0)
+    expect(test.ctx.goals.get(test.agent)).toMatchObject({ roundsStarted: 0, phase: 'active' })
+
+    emitSubagentEnd(test.ctx, test.agent, 'post-waterfall-race')
+    wakeParent(test.agent, 'post-waterfall child settled')
+    await waitForGoal(test.ctx, test.agent, goal => goal?.phase === 'blocked')
+    expect(test.adapter.requests).toHaveLength(2)
+  })
+
+  it('ignores a retired parent end edge even when its run id is reused', async () => {
+    const test = await harness([textResponse('settlement wake'), textResponse('after current child')])
+    await mountSubagents(test)
+    const parentId = SessionId('goal-session-replaced-subagent-parent')
+    const retired = await test.ctx.agents.create({
+      sessionId: parentId,
+      agentOptions: { provider: 'mock', model: 'mock' },
+    })
+    emitSubagentStart(test.ctx, retired.agent, 'parent-scoped-run')
+    await retired.dispose()
+    const replacement = await test.ctx.agents.create({
+      sessionId: parentId,
+      agentOptions: { provider: 'mock', model: 'mock' },
+    })
+    emitSubagentStart(test.ctx, replacement.agent, 'parent-scoped-run')
+    test.ctx.goals.create(replacement.agent, { objective: 'ignore stale parent edges', maxGoalRounds: 1 })
+
+    emitSubagentEnd(test.ctx, retired.agent, 'parent-scoped-run')
+    await settleScheduling()
+    expect(test.adapter.requests).toHaveLength(0)
+
+    emitSubagentEnd(test.ctx, replacement.agent, 'parent-scoped-run')
+    wakeParent(replacement.agent, 'replacement child settled')
+    await waitForGoal(test.ctx, replacement.agent, goal => goal?.phase === 'blocked')
+    expect(test.adapter.requests).toHaveLength(2)
+    await replacement.dispose()
   })
 
   it('never adopts activation from an already-live driver and waits for explicit resume', async () => {
@@ -738,6 +1304,63 @@ describe('same-session goal driving', () => {
 
     expect(goal).toMatchObject({ phase: 'active', roundsStarted: 0 })
     expect(test.adapter.requests).toHaveLength(0)
+  })
+
+  it('fails a final step-admission read closed before the durable step boundary', async () => {
+    const test = await harness([])
+    let armed = true
+    test.ctx.on('agent/pre-step', ({ messages }, next) => {
+      if (!armed || !messages.some(message => message.source.kind === 'goal' && message.source.round > 0)) {
+        return next()
+      }
+      return new Promise<PreStepDecision>((resolve, reject) => {
+        void next().then((decision) => {
+          // Let the driver's post-waterfall read complete, then fail the final
+          // synchronous admission read before AgentLoop can append step/start.
+          resolve(decision)
+          queueMicrotask(() => {
+            armed = false
+            vi.spyOn(test.ctx.goals, 'get').mockImplementationOnce(() => {
+              throw new Error('step-admission projection failed')
+            })
+          })
+        }, reject)
+      })
+    })
+    test.ctx.goals.create(test.agent, { objective: 'block final admission failure' })
+
+    const goal = await waitForGoal(test.ctx, test.agent, current => current?.activation === 'disarmed')
+
+    expect(goal).toMatchObject({ phase: 'active', roundsStarted: 0 })
+    expect(test.adapter.requests).toHaveLength(0)
+    expect(test.agent.session.events.some(event => event.type === 'step/start')).toBe(false)
+  })
+
+  it('rejects final step admission when session restart clears the reservation', async () => {
+    const test = await harness([])
+    let reset = false
+    test.ctx.on('agent/pre-step', ({ messages }, next) => {
+      if (reset || !messages.some(message => message.source.kind === 'goal' && message.source.round > 0)) {
+        return next()
+      }
+      return new Promise<PreStepDecision>((resolve, reject) => {
+        void next().then((decision) => {
+          resolve(decision)
+          queueMicrotask(() => {
+            reset = true
+            agentEvents(test.ctx, test.agent).emit('agent/session-start', { source: 'resume' })
+          })
+        }, reject)
+      })
+    })
+    test.ctx.goals.create(test.agent, { objective: 'fence final admission restart' })
+
+    const goal = await waitForGoal(test.ctx, test.agent, current => current?.activation === 'disarmed')
+
+    expect(reset).toBe(true)
+    expect(goal).toMatchObject({ phase: 'active', roundsStarted: 0 })
+    expect(test.adapter.requests).toHaveLength(0)
+    expect(test.agent.session.events.some(event => event.type === 'step/start')).toBe(false)
   })
 
   it('blocks forged goal attribution without touching an absent reservation', async () => {

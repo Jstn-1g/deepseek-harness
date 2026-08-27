@@ -333,6 +333,27 @@ describe('agentEvents()', () => {
     expect(heard).toEqual([{ agent, turn: 3, signal }])
   })
 
+  it('dispatches a synchronous bail with the fused agent subject', () => {
+    const ctx = new Context()
+    const agent = stubAgent('bail-event')
+    const signal = new AbortController().signal
+    const heard: Array<{ agent: Agent; turn: number; step: number }> = []
+    ctx.on('agent/step-admission', ({ agent: subject, turn, step }) => {
+      heard.push({ agent: subject, turn, step })
+      return { kind: 'reject' }
+    })
+
+    const decision = agentEvents(ctx, agent).bail('agent/step-admission', {
+      messages: [],
+      turn: 2,
+      step: 3,
+      signal,
+    })
+
+    expect(decision).toEqual({ kind: 'reject' })
+    expect(heard).toEqual([{ agent, turn: 2, step: 3 }])
+  })
+
   it('injects the fused subject even when the payload carries a conflicting agent field', async () => {
     const ctx = new Context()
     const agent = stubAgent('fused-subject')

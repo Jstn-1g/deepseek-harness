@@ -346,6 +346,22 @@
         "tests/**/*.ts"
       ]
     },
+    "packages/goal/goal-round-driver": {
+      "entry": [
+        "tests/**/*.spec.ts",
+        "tests/fixtures/loader-composition/runtime.ts"
+      ],
+      "project": [
+        "src/**/*.ts",
+        "tests/**/*.ts"
+      ],
+      "ignoreDependencies": [
+        "@deepseek-ai/dsh-agent-spine-demo",
+        "@deepseek-ai/dsh-session-checkpoint-policy",
+        "@deepseek-ai/dsh-session-persistence-jsonl",
+        "@deepseek-ai/dsh-tool-subagent"
+      ]
+    },
     "packages/session-query/session-query-sqlite": {
       "entry": [
         "tests/**/*.spec.ts",

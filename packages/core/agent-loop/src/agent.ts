@@ -276,6 +276,18 @@ export class ReactLoopAgent implements Agent {
           return false
         }
         signal.throwIfAborted()
+        // This synchronous bail is the final admission boundary. There is no
+        // await or queued continuation between it and the durable step commit.
+        const admission = this.dispatch.bail('agent/step-admission', {
+          messages: decision.messages,
+          turn,
+          step,
+          signal,
+        })
+        if (admission?.kind === 'reject') {
+          turnEnds = { kind: 'blocked' }
+          return false
+        }
         this.session.append('step/start', { turn, step })
         phase.step = step
         try {

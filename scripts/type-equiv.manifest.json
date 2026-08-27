@@ -138,6 +138,11 @@
     },
     {
       "doc": "docs/subsystems/core.md",
+      "symbol": "StepAdmissionDecision",
+      "source": "packages/core/agent/src/runtime-types.ts"
+    },
+    {
+      "doc": "docs/subsystems/core.md",
       "symbol": "RequestErrorAction",
       "source": "packages/core/agent/src/runtime-types.ts"
     },

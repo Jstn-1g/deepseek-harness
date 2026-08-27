@@ -225,6 +225,13 @@ type PreStepDecision =
   | { kind: 'enter'; messages: UserMessage[] }
 ```
 
+`agent/step-admission` runs synchronously after that waterfall settles and immediately before `step/start`. It receives the final messages as a read-only batch and cannot rewrite them. The first listener to return `{ kind: 'reject' }` closes a blocked no-step turn; when every listener returns `undefined`, the loop commits the step without an intervening await:
+
+```ts type-equiv
+/** Synchronous final decision immediately before a prepared step commits. */
+type StepAdmissionDecision = { kind: 'reject' } | undefined
+```
+
 `agent/request-error` runs after a failed model step closes and before its turn closes. Listeners can repair durable state or await policy work while the failed turn's signal is still live. A handling listener returns `{ kind: 'retry' }` without calling `next()`; the default `undefined` leaves the failure terminal.
 
 ```ts type-equiv
@@ -232,7 +239,7 @@ type PreStepDecision =
 type RequestErrorAction = { kind: 'retry' } | undefined
 ```
 
-`agent/pre-step` is the only serial listener chain before request derivation. `agent/turn-stopping` runs when a turn has no tool or steering continuation, before one final steering drain.
+`agent/pre-step` is the only asynchronous listener chain before request derivation. `agent/step-admission` is its synchronous final admission edge. `agent/turn-stopping` runs when a turn has no tool or steering continuation, before one final steering drain.
 
 `agent/session-start` carries a `SessionStartSource` (why the session lifecycle began; a bridge keys its SessionStart matcher on it):
 
@@ -986,6 +993,35 @@ Agent status changed (`idle` ⇄ `running`). A waking delivery enters `running` 
 ```
 
 Types: [Scoped](scope.md)
+
+Source: [`packages/core/agent/src/runtime-types.ts`](../../packages/core/agent/src/runtime-types.ts)
+
+<a id="agentstep-admission--bail"></a>
+
+#### `agent/step-admission` — bail
+
+Make one final synchronous, read-only admission check after the async `agent/pre-step` waterfall and immediately before `step/start`. The loop does not await between this event and the durable step boundary, so a listener can close lifecycle races that land after the waterfall. Return `{ kind: 'reject' }` to close a no-step blocked turn; `undefined` admits. This seam cannot rewrite messages and listeners must not start async work.
+
+```ts cordis-catalog
+/**
+ * Make one final synchronous, read-only admission check after the async
+ * `agent/pre-step` waterfall and immediately before `step/start`. The loop
+ * does not await between this event and the durable step boundary, so a
+ * listener can close lifecycle races that land after the waterfall. Return
+ * `{ kind: 'reject' }` to close a no-step blocked turn; `undefined` admits.
+ * This seam cannot rewrite messages and listeners must not start async work.
+ * @param payload.agent - the agent proposing the prepared step.
+ * @param payload.messages - final messages that would enter the step.
+ * @param payload.turn - the turn that would own the step.
+ * @param payload.step - the step about to commit.
+ * @param payload.signal - the current turn's cancellation signal.
+ * Scope-filtered dispatch (`@deepseek-ai/dsh-scope`): agent-scoped listeners receive only that agent.
+ * @mode bail
+ */
+'agent/step-admission'(this: Scoped<Agent>, payload: { agent: Agent; messages: readonly UserMessage[]; turn: number; step: number; signal: AbortSignal }): StepAdmissionDecision
+```
+
+Types: [Scoped](scope.md) · [UserMessage](session.md)
 
 Source: [`packages/core/agent/src/runtime-types.ts`](../../packages/core/agent/src/runtime-types.ts)
 

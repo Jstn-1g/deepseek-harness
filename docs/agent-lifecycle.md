@@ -30,6 +30,11 @@ sequenceDiagram
   alt proposed step rejected or pre-step failed
     Driver-->>Driver: claimed batch stays removed, the open turn spends no step
   else enter proposed step
+  Driver->>Hooks: <code>agent/step-admission</code> synchronous bail
+  Hooks-->>Driver: final reject or admit
+  alt final admission rejected
+    Driver-->>Driver: claimed batch stays removed, the open turn spends no step
+  else final admission open
   Driver->>Session: <code>step/start</code>
   Driver->>Session: <code>user/message</code> per entered message
   Driver->>Prompt: <code>system-prompt/assemble</code> waterfall
@@ -64,6 +69,8 @@ sequenceDiagram
     Driver-->>SDK: <code>agent/inbox/claimed</code> { message, turn } per message
     Driver->>Hooks: <code>agent/pre-step</code> waterfall
     Hooks-->>Driver: authoritative reject or enter(messages)
+    Driver->>Hooks: <code>agent/step-admission</code> synchronous bail before the next step
+  end
   end
   end
   end
@@ -75,7 +82,7 @@ The `assistant/message` event records every successful provider call, including 
 
 `dsh-compaction-basic` uses `agent/pre-step` for pressure before request derivation and `agent/request-error` only for canonical context overflow. Once either trigger qualifies, optional tool-result pruning runs before summary selection. Recovery works between the closed failed step and failed turn close, and opens a fresh retry turn only when pruning or summarization advances the surface replacement generation; otherwise the original request error remains authoritative.
 
-The returned `agent/pre-step` decision is authoritative; listeners wrapping `next()` preserve downstream messages unless replacement is intentional. Steering and injected context pass through the same waterfall after a later claim operation takes their next-step batch.
+The returned `agent/pre-step` decision owns message rewriting. After it settles, `agent/step-admission` performs one final synchronous, read-only bail with no await before `step/start`; it can reject lifecycle state that changed across the waterfall continuation edge. Steering and injected context pass through both boundaries after a later claim operation takes their next-step batch.
 
 SDK users that need replayable transcript data should consume `session/event`; `agent/*` is the live coordination API for queue/status, prompt interception, request construction, steering, continuation, and errors.
 

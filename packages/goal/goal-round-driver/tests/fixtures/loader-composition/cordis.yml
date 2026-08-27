@@ -1,0 +1,42 @@
+# Test-only real composition for Discussion #4715. The deterministic provider
+# delays startup, result settlement, and disposal independently.
+- id: fixture-runtime
+  name: './runtime.ts'
+
+- id: agent-spine
+  name: '@deepseek-ai/dsh-agent-spine-demo'
+  config:
+    agents:
+      - id: main
+        provider: goal-subagent-fixture
+        model: goal-subagent-fixture
+        cwd: !!js process.cwd()
+    persona: 'Exercise the exact parent/subagent scheduling envelope.'
+    workspaceContext: false
+    skills:
+      enabled: false
+    toolBash: false
+    goals:
+      domain:
+        defaultMaxGoalRounds: 1
+    toolJobs: {}
+
+- id: persistence
+  name: '@deepseek-ai/dsh-session-persistence-jsonl'
+  config:
+    root: './.sessions'
+    compression: none
+
+- id: checkpoint-policy
+  name: '@deepseek-ai/dsh-session-checkpoint-policy'
+
+- id: subagent
+  name: '@deepseek-ai/dsh-subagent'
+
+- id: tool-subagent
+  name: '@deepseek-ai/dsh-tool-subagent'
+  config:
+    provider: delayed-fixture
+    toolName: subagent
+    backgroundMode: one-shot
+    maxDepth: provider-managed

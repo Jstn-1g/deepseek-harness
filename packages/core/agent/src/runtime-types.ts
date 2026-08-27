@@ -54,6 +54,9 @@ export type PreStepDecision =
   | { kind: 'reject' }
   | { kind: 'enter'; messages: UserMessage[] }
 
+/** Synchronous final decision immediately before a prepared step commits. */
+export type StepAdmissionDecision = { kind: 'reject' } | undefined
+
 /** Action returned by a listener that owns model-request recovery. */
 export type RequestErrorAction = { kind: 'retry' } | undefined
 
@@ -229,6 +232,22 @@ declare module '@deepseek-ai/cordis' {
      * @mode waterfall
      */
     'agent/pre-step'(this: Scoped<Agent>, payload: { agent: Agent; messages: UserMessage[]; turn: number; step: number; signal: AbortSignal }, next: () => Promise<PreStepDecision>): Promise<PreStepDecision>
+    /**
+     * Make one final synchronous, read-only admission check after the async
+     * `agent/pre-step` waterfall and immediately before `step/start`. The loop
+     * does not await between this event and the durable step boundary, so a
+     * listener can close lifecycle races that land after the waterfall. Return
+     * `{ kind: 'reject' }` to close a no-step blocked turn; `undefined` admits.
+     * This seam cannot rewrite messages and listeners must not start async work.
+     * @param payload.agent - the agent proposing the prepared step.
+     * @param payload.messages - final messages that would enter the step.
+     * @param payload.turn - the turn that would own the step.
+     * @param payload.step - the step about to commit.
+     * @param payload.signal - the current turn's cancellation signal.
+     * Scope-filtered dispatch (`@deepseek-ai/dsh-scope`): agent-scoped listeners receive only that agent.
+     * @mode bail
+     */
+    'agent/step-admission'(this: Scoped<Agent>, payload: { agent: Agent; messages: readonly UserMessage[]; turn: number; step: number; signal: AbortSignal }): StepAdmissionDecision
     /**
      * Replace the frozen call configuration. `await next()` yields the config
      * the machine would use (agent options on the first request, the logged

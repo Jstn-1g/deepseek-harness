@@ -21,7 +21,7 @@ The plugin has no tunable configuration. `maxGoalRounds` belongs to the goal def
 
 ## Round contract
 
-When an exact live agent is idle with an active, armed goal and remaining capacity, the driver first checkpoints pending goal mutations, then reserves `roundsStarted + 1` for the current `{ goalId, revision }`. It queues one `<goal_round>` prompt with `GoalMessageSource`. The `agent/pre-step` listener verifies the complete claimed record and current goal both before and after downstream listeners; only an entered `user/message` increments `roundsStarted`. A reservation rejected as stale does not consume the round number.
+When an exact live agent is idle with an active, armed goal and remaining capacity, the driver first checkpoints pending goal mutations, then reserves `roundsStarted + 1` for the current `{ goalId, revision }`. It queues one `<goal_round>` prompt with `GoalMessageSource`. The `agent/pre-step` listener verifies the complete claimed record and current goal both before and after downstream listeners. A final synchronous `agent/step-admission` check then revalidates the reservation with no await before `step/start`; only an entered `user/message` increments `roundsStarted`. A reservation rejected as stale does not consume the round number.
 
 `MessageId` identifies the reserved message through durable inbox insertion and claim; it does not identify a turn result. Human messages do not consume the goal cap. If human work enters the inbox before a reservation or joins its pending batch, automatic work yields until the agent becomes idle; a pending automatic prompt in a mixed batch is rejected and re-reserved only after that checkpoint.
 
@@ -31,13 +31,17 @@ The retained prompt names the JSON-quoted objective and `round/maxGoalRounds`, t
 
 At whole-agent idle, durable goal phase and revision are authoritative. An active, armed goal with capacity reserves its next round; completion, pause, blocking, and edits suppress continuation. The driver does not classify the preceding activity by correlating the goal message with `turn/end`, so provider errors and token limits are not prompt-level goal outcomes.
 
+An observed parent-scoped subagent activation epoch also suppresses continuation. `subagent/start` blocks a new reservation and invalidates a reservation that has not crossed the final synchronous step-admission fence. `subagent/end` only clears its matching epoch; it does not schedule a recheck because a one-shot result can arrive before the run has finished disposal.
+
+When the optional Jobs service is composed, an exact-owner `kind: 'subagent'` Job in `running` or `stopping` state closes that async-start and dispose window. Only the final active-to-terminal transition schedules one deferred, coalesced recheck, after the Job completion reporter has had a chance to queue or inject its parent notice. Runs and Jobs owned by another parent, unowned or generic Jobs, unknown terminal events, and terminal events scoped to a retired `Agent` lifecycle do not affect admission.
+
 ## Lifecycle and durability
 
 `goal/changed` creates a durability obligation. Before queuing work, the driver awaits `ctx.sessions.flush()` and rechecks both the goal revision and competing input after the await. A flush failure arriving through `agent/error` disarms continuation before another round can start.
 
 Activation is never inherited when this plugin loads over an existing agent. `GoalService.disarm()` removes process-local authority without changing durable phase, revision, or history; explicit human-authorized resume records the later reactivation. The same rule applies after session resume and fork through the goal domain's `agent/session-start` handling.
 
-Cancellation removes pending inbox work or leaves an agent-wide aborted state. At the next idle checkpoint the driver pauses a goal with a reserved or admitted attempt so cancellation cannot auto-restart it; cancellation unrelated to a goal attempt only disarms process-local continuation. If the pause mutation fails, the driver falls back to disarming. Plugin teardown closes admission, disarms every live goal, cancels active work with the `parent` cause, and awaits the driver plus agent quiescence while its event fence remains installed.
+Cancellation removes pending inbox work or leaves an agent-wide aborted state. At the next idle checkpoint the driver pauses a goal with a reserved or admitted attempt so cancellation cannot auto-restart it; cancellation unrelated to a goal attempt only disarms process-local continuation. If the pause mutation fails, the driver falls back to disarming. Normal agent creation, loading, and active states admit scheduling; failed, unloading, and disposed owner scopes do not. This keeps a terminal subagent Job notification raised during owner disposal from waking a final goal round. Plugin teardown closes admission, disarms every live goal, cancels active work with the `parent` cause, and awaits the driver plus agent quiescence while its event fence remains installed.
 
 ## Model Experience
 
@@ -59,6 +63,7 @@ Append-only within an epoch: each admitted round extends the existing conversati
 
 - **No independent evaluator** — the model-facing goal policy decides when evidence is sufficient for completion and whether a blocker is semantically unchanged; evaluator-backed certification remains deferred.
 - **Same-session execution only** — this package deliberately does not spawn a fresh agent, fork a session prefix, or implement Ralph-style independent attempts; that workflow belongs to its own plugin layer.
+- **Generic background Jobs are separate** — the admission fence observes only exact-owner `kind: 'subagent'` Jobs to close their async-start and dispose windows. A general policy for goal continuation alongside arbitrary detached Jobs remains tracked in [Discussion #4664](https://github.com/deepseek-ai/deepseek-harness/discussions/4664).
 - **Accepted-queue unload race** — Cordis plugin unload is asynchronous. A goal prompt already accepted by the agent inbox can begin and consume its round before unload starts; teardown then cancels the request, disarms the goal, and awaits quiescence. No later round starts.
 - **Round cap, not resource budget** — token, currency, time, and provider quota policies remain independent. Their session events are not attributed to the goal message or mapped into goal blocker codes.
 - **No abnormal auto-retry** — transient provider and persistence failures require a later human-authorized resume rather than an implicit retry policy.

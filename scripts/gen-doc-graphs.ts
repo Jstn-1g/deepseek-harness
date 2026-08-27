@@ -808,7 +808,7 @@ type CallSiteIndex = Map<ts.SignatureDeclaration | ts.JSDocSignature, ts.CallExp
  * must appear here — the prefilter drops non-members before any branch runs,
  * so a branch for an unlisted name is silently dead.
  */
-const EVENT_API_METHODS = new Set(['on', 'once', 'emit', 'parallel', 'serial', 'waterfall', 'dispatch'])
+const EVENT_API_METHODS = new Set(['on', 'once', 'emit', 'bail', 'parallel', 'serial', 'waterfall', 'dispatch'])
 
 /**
  * Collect event dispatch/listener relations from real cross-file receiver types.
@@ -966,7 +966,8 @@ export class EventRelationCollector {
             const eventNames = this.eventNamesFromCall(node, receiverKind)
             if (method === 'on' || method === 'once') {
               for (const event of eventNames) this.ensure(event).listeners.add(source.pkg)
-            } else if (method === 'emit' || method === 'parallel' || method === 'serial' || method === 'waterfall') {
+            } else if (method === 'emit' || method === 'bail' || method === 'parallel'
+              || method === 'serial' || method === 'waterfall') {
               for (const event of eventNames) this.addDispatcher(event, source.pkg, method)
             }
           }
@@ -1281,6 +1282,11 @@ function renderLifecycle(): string {
     '  alt proposed step rejected or pre-step failed',
     '    Driver-->>Driver: claimed batch stays removed, the open turn spends no step',
     '  else enter proposed step',
+    `  Driver->>Hooks: ${mermaidCode('agent/step-admission')} synchronous bail`,
+    '  Hooks-->>Driver: final reject or admit',
+    '  alt final admission rejected',
+    '    Driver-->>Driver: claimed batch stays removed, the open turn spends no step',
+    '  else final admission open',
     `  Driver->>Session: ${mermaidCode('step/start')}`,
     `  Driver->>Session: ${mermaidCode('user/message')} per entered message`,
     `  Driver->>Prompt: ${mermaidCode('system-prompt/assemble')} waterfall`,
@@ -1315,6 +1321,8 @@ function renderLifecycle(): string {
     `    Driver-->>SDK: ${mermaidCode('agent/inbox/claimed')} { message, turn } per message`,
     `    Driver->>Hooks: ${mermaidCode('agent/pre-step')} waterfall`,
     '    Hooks-->>Driver: authoritative reject or enter(messages)',
+    `    Driver->>Hooks: ${mermaidCode('agent/step-admission')} synchronous bail before the next step`,
+    '  end',
     '  end',
     '  end',
     '  end',
@@ -1326,7 +1334,7 @@ function renderLifecycle(): string {
     '',
     '`dsh-compaction-basic` uses `agent/pre-step` for pressure before request derivation and `agent/request-error` only for canonical context overflow. Once either trigger qualifies, optional tool-result pruning runs before summary selection. Recovery works between the closed failed step and failed turn close, and opens a fresh retry turn only when pruning or summarization advances the surface replacement generation; otherwise the original request error remains authoritative.',
     '',
-    'The returned `agent/pre-step` decision is authoritative; listeners wrapping `next()` preserve downstream messages unless replacement is intentional. Steering and injected context pass through the same waterfall after a later claim operation takes their next-step batch.',
+    'The returned `agent/pre-step` decision owns message rewriting. After it settles, `agent/step-admission` performs one final synchronous, read-only bail with no await before `step/start`; it can reject lifecycle state that changed across the waterfall continuation edge. Steering and injected context pass through both boundaries after a later claim operation takes their next-step batch.',
     '',
     'SDK users that need replayable transcript data should consume `session/event`; `agent/*` is the live coordination API for queue/status, prompt interception, request construction, steering, continuation, and errors.',
     '',

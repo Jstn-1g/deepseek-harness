@@ -8,9 +8,12 @@ import { FiberState } from '@deepseek-ai/cordis'
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent, PreStepDecision } from '@deepseek-ai/dsh-agent'
 import type { GoalMessageSource, GoalRef, GoalView } from '@deepseek-ai/dsh-goal'
+import type { JobSnapshot } from '@deepseek-ai/dsh-jobs'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
 import type { ContentBlock, MessageId, MessageSource } from '@deepseek-ai/dsh-llm'
+import { carrierKeyOf } from '@deepseek-ai/dsh-scope'
 import type { Session, SessionEvent, UserMessage } from '@deepseek-ai/dsh-session'
+import type { SubagentRunId } from '@deepseek-ai/dsh-subagent'
 import { renderGoalRoundPrompt } from './prompt.ts'
 
 export { renderGoalRoundPrompt } from './prompt.ts'
@@ -37,6 +40,8 @@ interface RoundAttempt extends RoundIdentity {
 /** Serialized process-local scheduling state for one exact Agent lifecycle. */
 interface DriverState {
   readonly agent: Agent
+  readonly activeSubagentRuns: Set<SubagentRunId>
+  activeSubagentJob: boolean
   attempt: RoundAttempt | undefined
   competingQueued: boolean
   needsCheckpoint: boolean
@@ -76,12 +81,31 @@ function renderThrown(value: unknown): string {
 export function apply(ctx: Context): void {
   const states = new Map<Agent, DriverState>()
 
+  /** Whether Jobs still owns resource settlement for a one-shot child. */
+  function hasActiveSubagentJob(agent: Agent): boolean {
+    const jobs = ctx.get('jobs')
+    if (jobs === undefined) return false
+    return jobs.list(agent).some((job: JobSnapshot) => job.ownerSession === agent.id
+      && job.kind === 'subagent'
+      && (job.status === 'running' || job.status === 'stopping'))
+  }
+
+  /** Whether the Agent scope still admits work rather than tearing down. */
+  function agentAdmissionOpen(agent: Agent): boolean {
+    const state = agent.ctx.fiber.state
+    return state === FiberState.PENDING
+      || state === FiberState.LOADING
+      || state === FiberState.ACTIVE
+  }
+
   /** Create state for an exact currently live agent. */
   function stateFor(agent: Agent): DriverState {
     const existing = states.get(agent)
     if (existing !== undefined) return existing
     const state: DriverState = {
       agent,
+      activeSubagentRuns: new Set(),
+      activeSubagentJob: hasActiveSubagentJob(agent),
       attempt: undefined,
       competingQueued: false,
       needsCheckpoint: false,
@@ -101,11 +125,23 @@ export function apply(ctx: Context): void {
 
   /** Whether this exact lifecycle is quiescent with no competing prompt. */
   function readyToDrive(state: DriverState): boolean {
+    state.activeSubagentJob = hasActiveSubagentJob(state.agent)
     return ctx.fiber.state === FiberState.ACTIVE
       && !state.stopping
+      && agentAdmissionOpen(state.agent)
       && ctx.agents.get(state.agent.id) === state.agent
       && state.agent.status === 'idle'
+      && state.activeSubagentRuns.size === 0
+      && !state.activeSubagentJob
       && !state.competingQueued
+  }
+
+  /** Resolve a scoped lifecycle carrier to its exact currently live parent. */
+  function stateForCarrier(carrier: unknown): DriverState | undefined {
+    const parent = carrierKeyOf(carrier)
+    if (parent === undefined) return undefined
+    const agent = ctx.agents.list().find(candidate => candidate === parent)
+    return agent === undefined ? undefined : stateFor(agent)
   }
 
   /** Recheck every condition that an awaited checkpoint may have changed. */
@@ -124,7 +160,7 @@ export function apply(ctx: Context): void {
   }
 
   /** Preserve claimed step context when this driver drops only its own round. */
-  function restoreOtherClaimed(agent: Agent, messages: UserMessage[], messageId: MessageId): void {
+  function restoreOtherClaimed(agent: Agent, messages: readonly UserMessage[], messageId: MessageId): void {
     const retained = messages.filter(message => message.id !== messageId
       && !(message.source.kind === 'goal' && message.source.round === 0))
     for (const message of retained.toReversed()) {
@@ -275,6 +311,16 @@ export function apply(ctx: Context): void {
         requestDrive(state)
       }
     })
+    ctx.on('subagent/start', function (info) {
+      const state = stateForCarrier(this)
+      if (state === undefined) return
+      state.activeSubagentRuns.add(info.runId)
+    })
+    ctx.on('subagent/end', function (info) {
+      const state = stateForCarrier(this)
+      if (state === undefined) return
+      state.activeSubagentRuns.delete(info.runId)
+    })
     ctx.on('goal/changed', ({ agent }) => {
       const state = stateFor(agent)
       state.needsCheckpoint = true
@@ -338,12 +384,16 @@ export function apply(ctx: Context): void {
     ): boolean {
       const attempt = state.attempt
       const goal = currentGoal(state)
+      state.activeSubagentJob = hasActiveSubagentJob(state.agent)
       return ctx.fiber.state === FiberState.ACTIVE
         && !state.stopping && attempt !== undefined && attempt.phase === 'claimed'
-      && !attempt.stale && sameQueued(content, source, attempt)
-      && goal !== undefined && goal.id === source.goalId && goal.revision === source.revision
-      && goal.phase === 'active' && goal.activation === 'armed'
-      && source.round === goal.roundsStarted + 1
+        && agentAdmissionOpen(state.agent)
+        && state.activeSubagentRuns.size === 0
+        && !state.activeSubagentJob
+        && !attempt.stale && sameQueued(content, source, attempt)
+        && goal !== undefined && goal.id === source.goalId && goal.revision === source.revision
+        && goal.phase === 'active' && goal.activation === 'armed'
+        && source.round === goal.roundsStarted + 1
     }
 
     ctx.on('agent/pre-step', async ({ agent, messages, signal }, next): Promise<PreStepDecision> => {
@@ -413,6 +463,33 @@ export function apply(ctx: Context): void {
       return decision
     })
 
+    // The async pre-step waterfall has a final Promise-continuation edge before
+    // AgentLoop can commit. Revalidate at its synchronous admission boundary so
+    // a child activation in that edge cannot overlap an automatic goal round.
+    ctx.on('agent/step-admission', ({ agent, messages }) => {
+      const submitted = messages.find((message): message is UserMessage & { source: GoalMessageSource } =>
+        isGoalRoundSource(message.source))
+      if (submitted === undefined) return
+      const { content, source } = submitted
+      const state = stateFor(agent)
+      let valid = false
+      try {
+        valid = validReservation(state, content, source)
+      } catch (error: unknown) {
+        ctx.logger.warn(`goal-round-driver: step-admission check failed for agent "${agent.id}": ${renderThrown(error)}`)
+        disarm(state)
+      }
+      if (valid) return
+      const attempt = state.attempt
+      if (attempt !== undefined && sameRound(source, attempt)) {
+        attempt.stale = true
+        state.attempt = undefined
+      }
+      restoreOtherClaimed(agent, messages, submitted.id)
+      requestDrive(state)
+      return { kind: 'reject' } as const
+    })
+
     // Loading a lifecycle driver over existing agents never inherits hidden
     // automatic authority from an earlier producer instance.
     for (const agent of ctx.agents.list()) {
@@ -442,4 +519,23 @@ export function apply(ctx: Context): void {
       states.clear()
     }
   }, 'goal-round-driver lifecycle')
+
+  // Jobs is optional and may appear after this driver. Its envelope starts
+  // before an async one-shot provider publishes `subagent/start` and settles
+  // only after `run.dispose()`, closing both lifecycle gaps without treating
+  // unrelated background work as a goal dependency.
+  ctx.inject(['jobs'], (jobsCtx) => {
+    jobsCtx.jobs.onJobsChanged((owner) => {
+      const state = owner === undefined ? undefined : states.get(owner)
+      if (state === undefined) return
+      const wasActive = state.activeSubagentJob
+      state.activeSubagentJob = hasActiveSubagentJob(state.agent)
+      if (!agentAdmissionOpen(state.agent)
+        || !wasActive || state.activeSubagentJob) return
+      // Job completion reporters run after onJobsChanged in the same stack.
+      // Defer the drive so default delivery queues its notice first; quiet
+      // delivery leaves the notice injected for this goal wake to consume.
+      queueMicrotask(() => { requestDrive(state) })
+    })
+  })
 }

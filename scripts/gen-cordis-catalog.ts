@@ -274,6 +274,7 @@ export const LINK_MAP: Readonly<Record<string, string>> = {
   MessageFeedbackVersionConflict: 'feedback.md',
   UserMessage: 'session.md',
   PreStepDecision: 'core.md',
+  StepAdmissionDecision: 'core.md',
   PreStepContext: 'core.md',
   RequestErrorAction: 'core.md',
   RequestFailureContext: 'core.md',
