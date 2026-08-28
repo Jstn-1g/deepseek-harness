@@ -46,6 +46,7 @@ import {
 } from '@deepseek-ai/dsh-session-snapshot'
 import {
   DeepSeekHarness,
+  type DeepSeekHarnessOptions,
   type HarnessNotification,
   type NotificationSubscription,
   type RunResult,
@@ -360,14 +361,30 @@ function records(log: string): JsonObject[] {
     .map(line => JSON.parse(line) as JsonObject)
 }
 
-function modelFromSession(log: string): { provider: string; model: string } {
+interface SessionRoute {
+  readonly provider: string
+  readonly model: string
+  readonly reasoningEffort?: DeepSeekHarnessOptions['reasoningEffort']
+}
+
+function modelFromSession(log: string): SessionRoute {
   for (const record of records(log)) {
     if (record.type !== 'request/header') continue
     const data = record.data as JsonObject | undefined
     const header = data?.header as JsonObject | undefined
     const config = header?.config as JsonObject | undefined
     if (typeof config?.provider === 'string' && typeof config.model === 'string') {
-      return { provider: config.provider, model: config.model }
+      if (config.reasoningEffort !== undefined
+        && (typeof config.reasoningEffort !== 'string' || config.reasoningEffort.length === 0)) {
+        throw new Error('SDK snapshot request model has an invalid reasoning effort')
+      }
+      return {
+        provider: config.provider,
+        model: config.model,
+        ...config.reasoningEffort === undefined
+          ? {}
+          : { reasoningEffort: config.reasoningEffort as DeepSeekHarnessOptions['reasoningEffort'] },
+      }
     }
   }
   throw new Error('SDK snapshot session has no request model')
@@ -548,6 +565,7 @@ async function runScenario(scenario: CorpusScenario): Promise<{
     cwd,
     provider: route.provider,
     model: route.model,
+    ...route.reasoningEffort === undefined ? {} : { reasoningEffort: route.reasoningEffort },
   })
   try {
     const notifications: HarnessNotification[] = []

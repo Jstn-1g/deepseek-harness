@@ -37,4 +37,5 @@
             name: DeepSeek
             models:
               - id: deepseek-v4-flash
+                reasoningEfforts: [off, low, high, max]
               - id: deepseek-v4-pro

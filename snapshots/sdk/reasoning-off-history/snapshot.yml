@@ -1,0 +1,10 @@
+version: 1
+scenario: reasoning-off-history
+profile: sdk
+composition: default
+recording: authored
+header:
+  class: reasoning-off-history
+  pin: true
+  systemPromptSource: session/text-turn
+  toolSchemasSource: session/text-turn

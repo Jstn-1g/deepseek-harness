@@ -98,6 +98,19 @@ function resolveThinking(options: GenerateOptions, defaults: RequestDefaults): R
   return defaults.thinking === undefined ? {} : { thinking: defaults.thinking }
 }
 
+/** Omit replayed reasoning that DeepSeek rejects when the current request disables thinking. */
+function messagesForThinking(
+  messages: WireMessage[],
+  thinking: ResolvedThinking['thinking'],
+): WireMessage[] {
+  if (thinking !== 'disabled') return messages
+  return messages.map((message): WireMessage => {
+    if (message.role !== 'assistant' || message.reasoning_content === undefined) return message
+    const { reasoning_content: _reasoningContent, ...withoutReasoning } = message
+    return withoutReasoning
+  })
+}
+
 /** Join the text blocks of a message (used for user/tool-result content). */
 function flattenText(blocks: ContentBlock[]): string {
   return blocks
@@ -225,11 +238,11 @@ function serializeAssistant(message: Message): WireMessage {
     // the message sits durably in the session log, a null here bricks every
     // later turn of that session.
     content: text,
-    // CoT passback on every reasoning-carrying turn. The official rule
-    // (guides/thinking_mode.mdx) requires it on tool-call turns and ignores it
-    // elsewhere; a gateway re-encoding the conversation for another vendor
-    // recovers that turn's upstream thinking signature by hashing this exact
-    // text, which a tool-call-free turn carries nowhere else.
+    // CoT passback on every reasoning-carrying turn. Request assembly removes
+    // it only when the current request explicitly disables thinking. The
+    // official rule (guides/thinking_mode.mdx) requires it on tool-call turns;
+    // a gateway re-encoding the conversation for another vendor recovers that
+    // turn's upstream thinking signature by hashing this exact text.
     ...reasoning.length > 0 ? { reasoning_content: reasoning } : {},
     ...toolCalls.length > 0 ? { tool_calls: toolCalls } : {},
   }
@@ -356,7 +369,7 @@ function requestWithMessages(
   const resolvedThinking = resolveThinking(options, defaults)
   return {
     model: options.model,
-    messages,
+    messages: messagesForThinking(messages, resolvedThinking.thinking),
     stream: true,
     stream_options: { include_usage: true },
     ...resolvedThinking.thinking !== undefined ? { thinking: { type: resolvedThinking.thinking } } : {},

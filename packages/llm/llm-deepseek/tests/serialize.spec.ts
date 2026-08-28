@@ -232,6 +232,35 @@ describe('serializeRequest', () => {
     content: [{ type: 'text', text: 'hi' }],
     source: { kind: 'plugin', plugin: 'test' },
   })]
+  const reasonedHistory: Message[] = [
+    createMessage({
+      role: 'assistant',
+      content: [
+        { type: 'reasoning', text: 'private reasoning' },
+        { type: 'text', text: 'prior answer' },
+      ],
+      source: { kind: 'plugin', plugin: 'test' },
+    }),
+    ...history,
+  ]
+  const reasonedToolCallHistory: Message[] = [
+    createMessage({
+      role: 'assistant',
+      content: [
+        { type: 'reasoning', text: 'private tool reasoning' },
+        { type: 'tool-call', id: ToolCallId('history-call'), name: 'lookup', arguments: '{"query":"x"}' },
+      ],
+      source: { kind: 'plugin', plugin: 'test' },
+    }),
+    createUserMessage({
+      content: [{
+        type: 'tool-result',
+        toolCallId: ToolCallId('history-call'),
+        content: [{ type: 'text', text: 'result' }],
+      }],
+      source: { kind: 'plugin', plugin: 'test' },
+    }),
+  ]
 
   it('always streams with usage and maps the basics', () => {
     const wire = serializeRequest(request({ messages: history }))
@@ -286,20 +315,33 @@ describe('serializeRequest', () => {
 
   it('maps off to disabled thinking without a wire reasoning effort', () => {
     const wire = serializeRequest(
-      request({ messages: history, reasoningEffort: ReasoningEffortId('off') }),
+      request({ messages: reasonedToolCallHistory, reasoningEffort: ReasoningEffortId('off') }),
       { thinking: 'enabled', reasoningEffort: 'max' },
     )
     expect(wire.thinking).toEqual({ type: 'disabled' })
     expect(wire.reasoning_effort).toBeUndefined()
+    expect(wire.messages[0]).toEqual({
+      role: 'assistant',
+      content: '',
+      tool_calls: [{
+        id: 'history-call',
+        type: 'function',
+        function: { name: 'lookup', arguments: '{"query":"x"}' },
+      }],
+    })
   })
 
   it('re-enables thinking when max overrides an off default', () => {
     const wire = serializeRequest(
-      request({ messages: history, reasoningEffort: ReasoningEffortId('max') }),
+      request({ messages: reasonedToolCallHistory, reasoningEffort: ReasoningEffortId('max') }),
       { reasoningEffort: 'off' },
     )
     expect(wire.thinking).toEqual({ type: 'enabled' })
     expect(wire.reasoning_effort).toBe('max')
+    expect(wire.messages[0]).toMatchObject({
+      reasoning_content: 'private tool reasoning',
+      tool_calls: [{ id: 'history-call' }],
+    })
   })
 
   it('rejects enabling thinking when the deployment is locked to disabled', () => {
@@ -312,7 +354,7 @@ describe('serializeRequest', () => {
   it('disables thinking for session-title requests without changing adapter defaults', () => {
     const wire = serializeRequest(
       request({
-        messages: history,
+        messages: reasonedHistory,
         purpose: 'session-title',
         reasoningEffort: ReasoningEffortId('max'),
       }),
@@ -320,18 +362,27 @@ describe('serializeRequest', () => {
     )
     expect(wire.thinking).toEqual({ type: 'disabled' })
     expect(wire.reasoning_effort).toBeUndefined()
+    expect(wire.messages[0]).toEqual({ role: 'assistant', content: 'prior answer' })
+  })
+
+  it('omits reasoning history when the deployment disables thinking', () => {
+    const wire = serializeRequest(request({ messages: reasonedHistory }), { thinking: 'disabled' })
+    expect(wire.thinking).toEqual({ type: 'disabled' })
+    expect(wire.messages[0]).toEqual({ role: 'assistant', content: 'prior answer' })
   })
 
   it('omits thinking fields when unset (provider default applies)', () => {
-    const wire = serializeRequest(request({ messages: history }))
+    const wire = serializeRequest(request({ messages: reasonedHistory }))
     expect(wire.thinking).toBeUndefined()
     expect(wire.reasoning_effort).toBeUndefined()
+    expect(wire.messages[0]).toMatchObject({ reasoning_content: 'private reasoning' })
   })
 
   it('preserves an explicit enabled default without inventing a wire effort', () => {
-    const wire = serializeRequest(request({ messages: history }), { thinking: 'enabled' })
+    const wire = serializeRequest(request({ messages: reasonedHistory }), { thinking: 'enabled' })
     expect(wire.thinking).toEqual({ type: 'enabled' })
     expect(wire.reasoning_effort).toBeUndefined()
+    expect(wire.messages[0]).toMatchObject({ reasoning_content: 'private reasoning' })
   })
 
   it('rejects an effort outside the DeepSeek capability', () => {
@@ -343,6 +394,36 @@ describe('serializeRequest', () => {
 })
 
 describe('image serialization', () => {
+  it('omits reasoning history when an image request disables thinking', async () => {
+    const ref = imageRef()
+    const wire = await serializeRequestWithImages(request({
+      model: 'deepseek-v4-flash-vision-exp',
+      messages: [
+        createMessage({
+          role: 'assistant',
+          content: [
+            { type: 'reasoning', text: 'private reasoning' },
+            { type: 'text', text: 'prior answer' },
+          ],
+          source: { kind: 'plugin', plugin: 'test' },
+        }),
+        createUserMessage({
+          content: [{ type: 'image', attachment: ref }],
+          source: { kind: 'plugin', plugin: 'test' },
+        }),
+      ],
+      reasoningEffort: ReasoningEffortId('off'),
+    }), {
+      ...inlineImageOptions([ref]),
+      maxImagesPerRequest: 10,
+      countQuantum: 1,
+    }, { thinking: 'enabled' })
+
+    expect(wire.thinking).toEqual({ type: 'disabled' })
+    expect(wire.messages[0]).toEqual({ role: 'assistant', content: 'prior answer' })
+    expect(wire.messages[1]).toMatchObject({ role: 'user' })
+  })
+
   it.each([
     'image/png',
     'image/jpeg',
