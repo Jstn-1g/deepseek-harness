@@ -14,6 +14,7 @@ kind: "package-reference"
 ## 目录
 
 - [使用本包](#use-this-package)
+- [经过认证的自定义 Host 路由](#authenticated-custom-host-routes)
 - [浏览器认证与请求信任](#browser-authentication-and-request-trust)
 - [Connection generation](#connection-generation)
 - [模型体验](#model-experience)
@@ -26,6 +27,67 @@ kind: "package-reference"
 ## 使用本包
 
 浏览器通过 HTTP POST 执行 Remote 一元调用；API Gateway 自己拥有 `/api/remote.mux` WebSocket 及其逻辑流。进程内组合通过 `connection.rpc.open` 提供等价的 Remote 流，不打开 WebSocket。Host half 拥有唯一 `/api` route、Fetch bridge、浏览器认证、Host/Origin 校验与精确 `GET`/`HEAD` 路由注册表。Typert Gateway 认领生成的 Remote endpoint，功能包注册 Session 日志下载等非 JSON 响应，未认领的请求返回 404。Loopback hostname 判定只供浏览器侧当前页面状态使用，留在包内。
+
+-----
+
+<a id="authenticated-custom-host-routes"></a>
+## 经过认证的自定义 Host 路由
+
+拥有自定义 HTTP upgrade 路由的 Host 插件必须同时注入 `connection` 与 `webServer`，通过自身 effect 注册精确路由，并在协议移交之前调用 `ctx.connection.requestRejection(request)`。返回 403 表示 Host/Origin 信任检查失败；返回 401 表示这些检查已通过，但请求没有有效的浏览器会话。只有 `undefined` 允许移交；它建立的是浏览器会话权限，而不是功能级同意、live Session 所有权或 Workspace 成员关系。
+
+```ts
+import { Buffer } from 'node:buffer'
+import type { IncomingMessage } from 'node:http'
+import type { Duplex } from 'node:stream'
+import type { Context } from '@deepseek-ai/cordis'
+import type {} from '@deepseek-ai/dsh-client-connection'
+import type {} from '@deepseek-ai/dsh-host-webserver'
+
+interface ProtocolOwner {
+  accept(request: IncomingMessage, socket: Duplex, head: Buffer): void
+  close(): Promise<void>
+}
+
+declare const protocol: ProtocolOwner
+
+export const name = 'my-stream'
+export const inject = ['connection', 'webServer']
+
+export function apply(ctx: Context): void {
+  ctx.effect(() => {
+    const unregister = ctx.webServer.registerUpgrade({
+      path: '/my-stream',
+      handler(request, socket, head) {
+        const rejection = ctx.connection.requestRejection(request)
+        if (rejection !== undefined) {
+          rejectUpgrade(socket, rejection)
+          return
+        }
+        protocol.accept(request, socket, head)
+      },
+    })
+    return async () => {
+      unregister()
+      await protocol.close()
+    }
+  }, 'my-stream: authenticated WebSocket')
+}
+
+function rejectUpgrade(socket: Duplex, status: 401 | 403): void {
+  const reason = status === 401 ? 'Unauthorized' : 'Forbidden'
+  const body = reason.toLowerCase()
+  socket.end([
+    `HTTP/1.1 ${String(status)} ${reason}`,
+    'Connection: close',
+    'Content-Type: text/plain; charset=utf-8',
+    `Content-Length: ${String(Buffer.byteLength(body))}`,
+    '',
+    body,
+  ].join('\r\n'))
+}
+```
+
+路由所有者仍须验证 WebSocket handshake 与协议、限制 payload 和连接生命周期、强制执行功能专属权限，并在 dispose 期间关闭所有已接受的 socket。Web server 会在自身停止时关闭升级后的 socket，但注销路由不会关闭该路由已经接受的连接。
 
 -----
 

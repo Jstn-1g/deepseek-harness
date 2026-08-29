@@ -1,7 +1,7 @@
 /** Node half: registers the /api prefix route bridging to the api gateway. */
 import { EventEmitter } from 'node:events'
 import { createServer, request as httpRequest } from 'node:http'
-import { Readable } from 'node:stream'
+import { Readable, type Duplex } from 'node:stream'
 import { Context } from '@deepseek-ai/cordis'
 import { describe, expect, it } from 'vitest'
 import type { AddressInfo } from 'node:net'
@@ -82,6 +82,7 @@ function fakeResponse(): {
 }
 
 async function mounted(config?: { trustedHosts?: string[] }): Promise<{
+  ctx: Context
   routes: WebRoute[]
   upgrades: WebUpgradeRoute[]
   connection: HostConnectionHandle
@@ -95,6 +96,7 @@ async function mounted(config?: { trustedHosts?: string[] }): Promise<{
   const fiber = ctx.plugin({ inject: [...inject], apply }, config)
   await fiber.await()
   return {
+    ctx,
     routes,
     upgrades,
     connection: ctx.get('connection') as HostConnectionHandle,
@@ -448,10 +450,22 @@ describe('connection node half', () => {
 })
 
 describe('connection node half over a real HTTP server', () => {
-  /** Serve the registered prefix route from a real server and return its port. */
-  async function serve(routes: WebRoute[]): Promise<{ port: number; close: () => Promise<void> }> {
+  /** Serve the registered HTTP and upgrade routes from a real server and return its port. */
+  async function serve(
+    routes: WebRoute[],
+    upgrades: WebUpgradeRoute[] = [],
+  ): Promise<{ port: number; close: () => Promise<void> }> {
     const server = createServer((request, response) => {
       void routes[0]!.handler(request, response)
+    })
+    server.on('upgrade', (request, socket, head) => {
+      const path = new URL(request.url ?? '/', 'http://x').pathname
+      const route = upgrades.find(candidate => candidate.path === path)
+      if (route === undefined) {
+        socket.destroy()
+        return
+      }
+      void route.handler(request, socket, head)
     })
     await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
     const address = server.address() as AddressInfo
@@ -487,6 +501,57 @@ describe('connection node half over a real HTTP server', () => {
     })
   }
 
+  /** One HTTP upgrade returning the route's status before protocol traffic starts. */
+  function callUpgrade(
+    port: number,
+    headers: { host: string; origin?: string; cookie?: string },
+  ): Promise<number> {
+    return new Promise((resolve, reject) => {
+      const request = httpRequest({
+        host: '127.0.0.1',
+        port,
+        path: '/my-stream',
+        method: 'GET',
+        headers: {
+          host: headers.host,
+          connection: 'Upgrade',
+          upgrade: 'websocket',
+          'sec-websocket-version': '13',
+          'sec-websocket-key': 'dGhlIHNhbXBsZSBub25jZQ==',
+          ...headers.origin === undefined
+            ? {}
+            : { origin: headers.origin, 'sec-fetch-site': 'same-origin' },
+          ...headers.cookie === undefined ? {} : { cookie: headers.cookie },
+        },
+      })
+      request.on('upgrade', (response, socket) => {
+        socket.destroy()
+        resolve(response.statusCode ?? 0)
+      })
+      request.on('response', (response) => {
+        const status = response.statusCode ?? 0
+        response.resume()
+        response.on('end', () => { resolve(status) })
+      })
+      request.on('error', reject)
+      request.end()
+    })
+  }
+
+  /** Reject before any WebSocket implementation takes ownership of the socket. */
+  function rejectUpgrade(socket: Duplex, status: 401 | 403): void {
+    const reason = status === 401 ? 'Unauthorized' : 'Forbidden'
+    const body = reason.toLowerCase()
+    socket.end([
+      `HTTP/1.1 ${String(status)} ${reason}`,
+      'Connection: close',
+      'Content-Type: text/plain; charset=utf-8',
+      `Content-Length: ${String(Buffer.byteLength(body))}`,
+      '',
+      body,
+    ].join('\r\n'))
+  }
+
   it('requires authentication uniformly over a real HTTP request', async () => {
     // A real IncomingMessage pins the exploit boundary: a client-controlled
     // Host naming loopback passes the rebinding fence but never authenticates.
@@ -519,6 +584,77 @@ describe('connection node half over a real HTTP server', () => {
       )).toBe(404)
     } finally {
       await close()
+      await dispose()
+    }
+  })
+
+  it('shares authentication with a disposable custom upgrade route', async () => {
+    const { ctx, routes, upgrades, connection, dispose } = await mounted({
+      trustedHosts: ['harness.example'],
+    })
+    let accepted = 0
+    let protocolClosed = 0
+    const routeFiber = ctx.plugin({
+      inject: ['connection', 'webServer'],
+      apply(routeCtx) {
+        routeCtx.effect(() => {
+          const unregister = routeCtx.webServer.registerUpgrade({
+            path: '/my-stream',
+            handler(request, socket) {
+              const rejection = routeCtx.connection.requestRejection(request)
+              if (rejection !== undefined) {
+                rejectUpgrade(socket, rejection)
+                return
+              }
+              accepted += 1
+              socket.end([
+                'HTTP/1.1 101 Switching Protocols',
+                'Connection: Upgrade',
+                'Upgrade: websocket',
+                '',
+                '',
+              ].join('\r\n'))
+            },
+          })
+          return async () => {
+            unregister()
+            protocolClosed += 1
+          }
+        }, 'test: authenticated custom upgrade route')
+      },
+    })
+    await routeFiber.await()
+    const { port, close } = await serve(routes, upgrades)
+    let routeDisposed = false
+    try {
+      expect(await callUpgrade(port, {
+        host: 'harness.example',
+        origin: 'http://harness.example',
+      })).toBe(401)
+      expect(await callUpgrade(port, {
+        host: 'other.example',
+        origin: 'http://other.example',
+      })).toBe(403)
+      expect(await callUpgrade(port, {
+        host: 'harness.example',
+        origin: 'http://other.example',
+      })).toBe(403)
+      expect(accepted).toBe(0)
+
+      expect(await callUpgrade(port, {
+        host: 'harness.example',
+        origin: 'http://harness.example',
+        cookie: browserCookie(connection, 'harness.example'),
+      })).toBe(101)
+      expect(accepted).toBe(1)
+
+      await routeFiber.dispose()
+      routeDisposed = true
+      expect(upgrades).toHaveLength(0)
+      expect(protocolClosed).toBe(1)
+    } finally {
+      await close()
+      if (!routeDisposed) await routeFiber.dispose()
       await dispose()
     }
   })

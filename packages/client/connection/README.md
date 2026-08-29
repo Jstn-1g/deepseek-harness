@@ -14,6 +14,7 @@ The package carries browser-to-Host Remote calls, exact Fetch responses, and con
 ## Table of Contents
 
 - [Use this package](#use-this-package)
+- [Authenticated custom Host routes](#authenticated-custom-host-routes)
 - [Browser authentication and request trust](#browser-authentication-and-request-trust)
 - [Connection generation](#connection-generation)
 - [Model Experience](#model-experience)
@@ -26,6 +27,67 @@ The package carries browser-to-Host Remote calls, exact Fetch responses, and con
 ## Use this package
 
 The browser uses HTTP POST for Remote unary calls. API Gateway owns the `/api/remote.mux` WebSocket and its logical streams; in-process compositions provide equivalent Remote streams through `connection.rpc.open` without opening a WebSocket. The Host half owns the sole `/api` route, Fetch bridge, browser authentication, Host/Origin checks, and exact `GET`/`HEAD` route registry. Typert Gateway claims generated Remote endpoints, feature packages register non-JSON responses such as Session-log downloads, and unclaimed requests return 404. Loopback hostname classification remains package-internal to the browser-facing Client state.
+
+-----
+
+<a id="authenticated-custom-host-routes"></a>
+## Authenticated custom Host routes
+
+A Host plugin that owns a custom HTTP upgrade route injects both `connection` and `webServer`, registers the exact route through its own effect, and calls `ctx.connection.requestRejection(request)` before protocol handoff. A 403 result means the Host/Origin trust checks failed; 401 means those checks passed but the request has no valid browser session. Only `undefined` permits handoff, and it establishes browser-session authority rather than feature-level consent, live Session ownership, or Workspace membership.
+
+```ts
+import { Buffer } from 'node:buffer'
+import type { IncomingMessage } from 'node:http'
+import type { Duplex } from 'node:stream'
+import type { Context } from '@deepseek-ai/cordis'
+import type {} from '@deepseek-ai/dsh-client-connection'
+import type {} from '@deepseek-ai/dsh-host-webserver'
+
+interface ProtocolOwner {
+  accept(request: IncomingMessage, socket: Duplex, head: Buffer): void
+  close(): Promise<void>
+}
+
+declare const protocol: ProtocolOwner
+
+export const name = 'my-stream'
+export const inject = ['connection', 'webServer']
+
+export function apply(ctx: Context): void {
+  ctx.effect(() => {
+    const unregister = ctx.webServer.registerUpgrade({
+      path: '/my-stream',
+      handler(request, socket, head) {
+        const rejection = ctx.connection.requestRejection(request)
+        if (rejection !== undefined) {
+          rejectUpgrade(socket, rejection)
+          return
+        }
+        protocol.accept(request, socket, head)
+      },
+    })
+    return async () => {
+      unregister()
+      await protocol.close()
+    }
+  }, 'my-stream: authenticated WebSocket')
+}
+
+function rejectUpgrade(socket: Duplex, status: 401 | 403): void {
+  const reason = status === 401 ? 'Unauthorized' : 'Forbidden'
+  const body = reason.toLowerCase()
+  socket.end([
+    `HTTP/1.1 ${String(status)} ${reason}`,
+    'Connection: close',
+    'Content-Type: text/plain; charset=utf-8',
+    `Content-Length: ${String(Buffer.byteLength(body))}`,
+    '',
+    body,
+  ].join('\r\n'))
+}
+```
+
+The route owner still validates the WebSocket handshake and protocol, bounds payloads and connection lifetimes, enforces feature-specific authority, and closes every accepted socket during disposal. The Web server closes upgraded sockets when the server itself stops, but unregistering a route does not close connections that the route already accepted.
 
 -----
 
