@@ -88,6 +88,7 @@ class LogicalStreamInbox {
  * answered it; a route's own 4xx is the tree talking and stays silent here.
  */
 const REFUSAL_STATUS = 500
+const INTERNAL_BASE = 'http://dsh.internal'
 
 const encoder = new TextEncoder()
 const SOURCE_MAP_TRAILER = /\/\/# sourceMappingURL=([^\r\n]+)\s*$/
@@ -128,6 +129,12 @@ function toBodyBuffer(body: RequestInit['body']): ArrayBuffer | undefined {
     return body.buffer.slice(body.byteOffset, body.byteOffset + body.byteLength)
   }
   throw new Error(`web-preview tunnel: unsupported request body ${Object.prototype.toString.call(body)}`)
+}
+
+/** Resolve relative tunnel targets when the containing page has an opaque origin. */
+function resolvePageBase(): string {
+  const location = (globalThis as { location?: { origin?: string } }).location
+  return location?.origin !== undefined && location.origin !== 'null' ? location.origin : INTERNAL_BASE
 }
 
 /** Statuses whose Response must carry a null body. */
@@ -201,7 +208,7 @@ export class WorkerTunnel {
       t: 'req',
       id,
       method: init?.method ?? 'GET',
-      url: new URL(input, globalThis.location.origin).toString(),
+      url: new URL(input, resolvePageBase()).toString(),
       headers: Object.fromEntries(new Headers(init?.headers).entries()),
       ...(init?.body === undefined || init.body === null
         ? {}

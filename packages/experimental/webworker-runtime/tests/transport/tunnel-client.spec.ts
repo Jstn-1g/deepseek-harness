@@ -91,6 +91,35 @@ function stubWorker(): {
   check('a normal reply warns about nothing', warnings.length, 0)
 }
 
+// A packaged file page has the opaque origin string "null". The Connection
+// already hands its injected transport an absolute internal URL, which must
+// cross the tunnel unchanged rather than being resolved against that origin.
+{
+  const location = (globalThis as { location: { origin: string } }).location
+  const previousOrigin = location.origin
+  try {
+    location.origin = 'null'
+    const { worker, sent, deliver } = stubWorker()
+    const tunnel = new WorkerTunnel(worker)
+    const response = tunnel.fetch(new URL('http://dsh.internal/api/session.list'), { method: 'POST' })
+    const request = sent[0] as unknown as { t: string; id: number; method: string; url: string }
+    check('an absolute internal url crosses a null-origin page',
+      [request.t, request.id, request.method, request.url],
+      ['req', 1, 'POST', 'http://dsh.internal/api/session.list'])
+    deliver({ t: 'res', id: 1, status: 200, headers: {}, message: '{"ok":true}' })
+    check('the null-origin request resolves', (await response).status, 200)
+    const boot = tunnel.fetch('/__boot__')
+    const relative = sent[1] as unknown as { t: string; id: number; method: string; url: string }
+    check('a relative request uses the internal null-origin base',
+      [relative.t, relative.id, relative.method, relative.url],
+      ['req', 2, 'GET', 'http://dsh.internal/__boot__'])
+    deliver({ t: 'res', id: 2, status: 200, headers: {}, message: '{}' })
+    check('the relative null-origin request resolves', (await boot).status, 200)
+  } finally {
+    location.origin = previousOrigin
+  }
+}
+
 // A null-body status resolves without a body rather than throwing.
 {
   const { worker, deliver } = stubWorker()
