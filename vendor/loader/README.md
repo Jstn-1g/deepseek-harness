@@ -22,6 +22,10 @@ await root.loader.await()
 root.loader.update(id, { config: { enabled: false } })
 ```
 
+## Plugin Export Forms
+
+A function plugin that keeps `name`, `Config`, `inject`, `provide`, or `intercept` as named exports must also export `apply` by name and omit a default export. If a default export would discard sibling Cordis metadata that it does not carry, or a sibling `name` differs from the selected value's name, the Loader warns with the module specifier or URL and continues with its existing default-export selection. Attach the metadata to the default export when using the class or function default-export form.
+
 ## Entry Options
 
 | Field | Description |

@@ -492,7 +492,7 @@ class Hmr extends Service {
     const attempts: Dict = {}
     try {
       for (const [, { filename }] of reloads) {
-        attempts[filename] = this.ctx.loader.unwrapExports(await this.ctx.loader.import(filename, this.getOuterStack))
+        attempts[filename] = this.ctx.loader.unwrapExports(await this.ctx.loader.import(filename, this.getOuterStack), filename)
       }
     } catch (e) {
       handleError(this.ctx, e)

@@ -7,6 +7,8 @@ import isolate from './config/isolate.ts'
 import { EntryTree } from './config/tree.ts'
 import { interpolate } from './config/utils.ts'
 
+const pluginMetadataKeys = ['name', 'Config', 'inject', 'provide', 'intercept'] as const
+
 /** Re-export entry node APIs. */
 export * from './config/entry.ts'
 /** Re-export nested entry group APIs. */
@@ -188,14 +190,54 @@ export class Loader extends EntryTree {
   exit() {
   }
 
-  /** Normalize ESM/CJS/default export shapes before applying a plugin. */
-  unwrapExports(exports: any) {
+  /**
+   * Normalize ESM/CJS/default export forms before applying a plugin.
+   *
+   * When `source` is provided, the loader warns if choosing a default export
+   * discards sibling Cordis plugin metadata that the default does not carry.
+   *
+   * @param exports — imported module exports or a plugin value.
+   * @param source — module specifier or URL used in metadata-loss diagnostics.
+   * @returns the plugin value selected by the existing interop rules.
+   */
+  unwrapExports(exports: any, source?: string) {
     if (isNullable(exports)) return exports
-    exports = exports.default ?? exports
+    const siblingMetadata = new Set<(typeof pluginMetadataKeys)[number]>()
+    const siblingNames: unknown[] = []
+    const unwrapDefault = (value: unknown) => {
+      const namespace = Object(value) as Record<string, unknown>
+      const fallback = namespace['default']
+      if (isNullable(fallback)) return value
+      if (source) {
+        for (const key of pluginMetadataKeys) {
+          if (!Object.hasOwn(namespace, key)) continue
+          siblingMetadata.add(key)
+          if (key !== 'name') continue
+          const descriptor = Object.getOwnPropertyDescriptor(namespace, key)
+          if (descriptor && 'value' in descriptor) siblingNames.push(descriptor.value)
+        }
+      }
+      return fallback
+    }
+
+    exports = unwrapDefault(exports)
     // https://github.com/evanw/esbuild/issues/2623
     // https://esbuild.github.io/content-types/#default-interop
-    if (!exports.__esModule) return exports
-    return exports.default ?? exports
+    if (exports.__esModule) exports = unwrapDefault(exports)
+    const target = Object(exports)
+    const discarded = pluginMetadataKeys.filter((key) => {
+      if (!siblingMetadata.has(key)) return false
+      if (!Reflect.has(target, key)) return true
+      return key === 'name' && siblingNames.some(name => !Object.is(name, Reflect.get(target, key)))
+    })
+    if (discarded.length) {
+      this.ctx.logger('loader').warn(
+        'plugin module %C default export discards Cordis metadata: %s; use named plugin exports or attach the metadata to the default export',
+        source,
+        discarded.join(', '),
+      )
+    }
+    return exports
   }
 }
 

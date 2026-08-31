@@ -214,7 +214,7 @@ export class Entry {
     let plugin: any
     try {
       plugin = diff.includes('name')
-        ? this.loader.unwrapExports(await this.parent.tree.import(candidate.name, this.getOuterStack))
+        ? this.loader.unwrapExports(await this.parent.tree.import(candidate.name, this.getOuterStack), candidate.name)
         : previous.runtime!.callback
     } catch (error) {
       throw updateError('import', candidate, error)
@@ -277,7 +277,7 @@ export class Entry {
   private async _init() {
     let plugin: any
     try {
-      plugin = this.loader.unwrapExports(await this.parent.tree.import(this.options.name, this.getOuterStack))
+      plugin = this.loader.unwrapExports(await this.parent.tree.import(this.options.name, this.getOuterStack), this.options.name)
     } catch (error) {
       throw updateError('import', this.options, error)
     }
